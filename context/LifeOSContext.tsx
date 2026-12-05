@@ -731,6 +731,8 @@ import {
   syncStudySessionToCloud,
   deleteStudySessionFromCloud,
   syncActiveStudyTimerToCloud,
+  fetchActiveStudyTimerFromServer,
+  getActiveStudyTimerTombstoneId,
   syncStopwatchRecordToCloud,
   deleteStopwatchRecordFromCloud,
   syncStudyNoteToCloud,
@@ -1232,6 +1234,101 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     } catch {}
   }, []);
 
+  // Reconciles the local active study timer against Firestore state (snapshot or authoritative server read).
+  // Prevents stale running timers from lingering after being finished/cancelled on another device,
+  // and blocks terminated sessions from resurrecting out of offline caches.
+  const reconcileActiveStudyTimerFromCloud = useCallback(
+    (
+      uid: string,
+      cloudTimer: ActiveStudyTimerState | null,
+      isAuthoritative: boolean,
+      deletionsMap?: Map<string, string>,
+      sessionsList?: StudySession[]
+    ) => {
+      if (!uid) return;
+      const pendingSet = getPendingWriteIds('active_study_timer', uid);
+      const pendingDel = getPendingWriteIds('active_study_timer_delete', uid);
+      if (pendingSet.size > 0 || pendingDel.size > 0) return;
+
+      const currentLocal = activeStudyTimerRef.current;
+      const dels = deletionsMap ?? deletionsRef.current;
+      const sessions = sessionsList ?? studySessionsRef.current;
+      const localDeleted = Storage.getDeletedIds();
+      const synced = Storage.getSyncedIds(uid);
+
+      const isTerminated = (sessionId: string): boolean => {
+        const tombstoneId = getActiveStudyTimerTombstoneId(sessionId);
+        return (
+          dels.has(tombstoneId) ||
+          localDeleted.has(tombstoneId) ||
+          sessions.some((s) => s.id === sessionId)
+        );
+      };
+
+      if (cloudTimer) {
+        if (isTerminated(cloudTimer.sessionId)) {
+          if (currentLocal?.sessionId === cloudTimer.sessionId) {
+            setActiveStudyTimer(null);
+            activeStudyTimerRef.current = null;
+            Storage.saveActiveStudyTimer(null, uid);
+          }
+          if (isAuthoritative) {
+            syncActiveStudyTimerToCloud(uid, null, true, cloudTimer.sessionId).catch(() => {});
+          }
+          return;
+        }
+
+        const cloudMs = cloudTimer.updatedAt ? new Date(cloudTimer.updatedAt).getTime() : 0;
+        const localMs = currentLocal?.updatedAt ? new Date(currentLocal.updatedAt).getTime() : 0;
+
+        const shouldAdoptCloud =
+          !currentLocal ||
+          isTerminated(currentLocal.sessionId) ||
+          (currentLocal.sessionId === cloudTimer.sessionId && cloudMs >= localMs) ||
+          (currentLocal.sessionId !== cloudTimer.sessionId &&
+            (cloudMs >= localMs || synced.has(currentLocal.sessionId) || currentLocal.userId === uid));
+
+        if (shouldAdoptCloud) {
+          setActiveStudyTimer(cloudTimer);
+          activeStudyTimerRef.current = cloudTimer;
+          Storage.saveActiveStudyTimer(cloudTimer, uid);
+        }
+        Storage.markSynced([cloudTimer.sessionId], uid);
+        return;
+      }
+
+      // cloudTimer is null (deleted / stopped on Firestore)
+      if (!currentLocal) return;
+
+      if (isTerminated(currentLocal.sessionId)) {
+        setActiveStudyTimer(null);
+        activeStudyTimerRef.current = null;
+        Storage.saveActiveStudyTimer(null, uid);
+        return;
+      }
+
+      if (isAuthoritative) {
+        if (synced.has(currentLocal.sessionId) || currentLocal.userId === uid) {
+          setActiveStudyTimer(null);
+          activeStudyTimerRef.current = null;
+          Storage.saveActiveStudyTimer(null, uid);
+        } else {
+          // Offline guest timer started before signing in -> adopt & sync to cloud
+          const adopted: ActiveStudyTimerState = { ...currentLocal, userId: uid };
+          setActiveStudyTimer(adopted);
+          activeStudyTimerRef.current = adopted;
+          Storage.saveActiveStudyTimer(adopted, uid);
+          syncActiveStudyTimerToCloud(uid, adopted)
+            .then(() => {
+              Storage.markSynced([adopted.sessionId], uid);
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    []
+  );
+
   // Firebase Auth State Listener & Immediate Real-time Cloud Sync
   useEffect(() => {
     let isEffectActive = true;
@@ -1350,6 +1447,15 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         unsubscribeFirestore = subscribeToUserCloudData(currentUser.uid, {
           onDeletions: (map) => {
             deletionsRef.current = map;
+            const currentTimer = activeStudyTimerRef.current;
+            if (
+              currentTimer &&
+              map.has(getActiveStudyTimerTombstoneId(currentTimer.sessionId))
+            ) {
+              setActiveStudyTimer(null);
+              activeStudyTimerRef.current = null;
+              Storage.saveActiveStudyTimer(null, currentUser.uid);
+            }
           },
           onHabits: (cloudHabits, meta) => {
             if (!cloudHabits) return;
@@ -1801,33 +1907,19 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             if (isAuthoritative && newToUpload.length > 0 && !isAccountSwitchActive) {
               newToUpload.forEach((s) => syncStudySessionToCloud(currentUser.uid, s));
             }
+            // If another device finished our currently running timer session, stop it locally right away
+            const runningLocal = activeStudyTimerRef.current;
+            if (runningLocal && merged.some((s) => s.id === runningLocal.sessionId)) {
+              setActiveStudyTimer(null);
+              activeStudyTimerRef.current = null;
+              Storage.saveActiveStudyTimer(null, currentUser.uid);
+            }
           },
           onActiveStudyTimer: (cloudTimer, meta) => {
             if (!isEffectActive || gen !== authGeneration || userRef.current?.uid !== currentUser.uid) return;
             if (meta?.hasPendingWrites) return;
             const isAuthoritative = !meta?.fromCache;
-            const pendingSet = getPendingWriteIds('active_study_timer', currentUser.uid);
-            const pendingDel = getPendingWriteIds('active_study_timer_delete', currentUser.uid);
-            if (pendingSet.size > 0 || pendingDel.size > 0) return;
-
-            const currentLocal = activeStudyTimerRef.current;
-            if (cloudTimer) {
-              const cloudMs = cloudTimer.updatedAt ? new Date(cloudTimer.updatedAt).getTime() : 0;
-              const localMs = currentLocal?.updatedAt ? new Date(currentLocal.updatedAt).getTime() : 0;
-              if (!currentLocal || cloudMs >= localMs) {
-                setActiveStudyTimer(cloudTimer);
-                activeStudyTimerRef.current = cloudTimer;
-                Storage.saveActiveStudyTimer(cloudTimer, currentUser.uid);
-              }
-            } else if (isAuthoritative && currentLocal) {
-              // Check if local was freshly started after initial session sync; only upload if never synced
-              const synced = Storage.getSyncedIds(currentUser.uid);
-              if (synced.has(currentLocal.sessionId)) {
-                setActiveStudyTimer(null);
-                activeStudyTimerRef.current = null;
-                Storage.saveActiveStudyTimer(null, currentUser.uid);
-              }
-            }
+            reconcileActiveStudyTimerFromCloud(currentUser.uid, cloudTimer, isAuthoritative);
           },
           onStopwatchRecords: (cloudRecords, meta) => {
             if (!isEffectActive || gen !== authGeneration || userRef.current?.uid !== currentUser.uid) return;
@@ -2098,6 +2190,26 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
               settingsRef.current = mergedSettings;
               Storage.saveSettings(mergedSettings);
             }
+            // Authoritative server check for active study timer so a sleeping mobile device
+            // immediately stops/updates its timer after a change made on another device.
+            const liveTimerRes = await fetchActiveStudyTimerFromServer(uid);
+            if (liveTimerRes.fetched) {
+              reconcileActiveStudyTimerFromCloud(
+                uid,
+                liveTimerRes.timer,
+                true,
+                deletions,
+                studySessionsRef.current
+              );
+            } else {
+              reconcileActiveStudyTimerFromCloud(
+                uid,
+                cloudData.activeStudyTimer,
+                false,
+                deletions,
+                studySessionsRef.current
+              );
+            }
             setLastSyncedAt(new Date());
           }
         } catch {
@@ -2156,7 +2268,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [reconcileActiveStudyTimerFromCloud]);
 
   // Sign in with Google (Gmail)
   const loginWithGoogle = useCallback(async () => {
@@ -2240,6 +2352,32 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             savingsSettingsRef.current = rawCloudData.savingsSettings;
             Storage.saveSavingsSettings(rawCloudData.savingsSettings);
           }
+          if (rawCloudData.studySessions && rawCloudData.studySessions.length > 0) {
+            setStudySessions(rawCloudData.studySessions);
+            studySessionsRef.current = rawCloudData.studySessions;
+            Storage.saveStudySessions(rawCloudData.studySessions, signedInUser.uid);
+            Storage.markSynced(rawCloudData.studySessions.map((s) => s.id), signedInUser.uid);
+          }
+          if (rawCloudData.studyNotes && rawCloudData.studyNotes.length > 0) {
+            setStudyNotes(rawCloudData.studyNotes);
+            studyNotesRef.current = rawCloudData.studyNotes;
+            Storage.saveStudyNotes(rawCloudData.studyNotes, signedInUser.uid);
+            Storage.markSynced(rawCloudData.studyNotes.map((n) => n.id), signedInUser.uid);
+          }
+          if (rawCloudData.stopwatchRecords && rawCloudData.stopwatchRecords.length > 0) {
+            setStopwatchRecords(rawCloudData.stopwatchRecords);
+            stopwatchRecordsRef.current = rawCloudData.stopwatchRecords;
+            Storage.saveStopwatchRecords(rawCloudData.stopwatchRecords, signedInUser.uid);
+            Storage.markSynced(rawCloudData.stopwatchRecords.map((r) => r.id), signedInUser.uid);
+          }
+          const loginTimerRes = await fetchActiveStudyTimerFromServer(signedInUser.uid);
+          reconcileActiveStudyTimerFromCloud(
+            signedInUser.uid,
+            loginTimerRes.fetched ? loginTimerRes.timer : rawCloudData.activeStudyTimer,
+            loginTimerRes.fetched,
+            rawCloudData.deletions,
+            rawCloudData.studySessions ?? studySessionsRef.current
+          );
         }
       } catch (e) {
         console.warn('Initial cloud pull on login error:', e);
@@ -2277,7 +2415,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setAuthLoading(false);
     }
-  }, [showToast]);
+  }, [showToast, reconcileActiveStudyTimerFromCloud]);
 
   // Sign out
   const logout = useCallback(async () => {
@@ -2513,6 +2651,34 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           Storage.saveSettings(mergedSettings);
         }
 
+        if (cloudData.studySessions !== null) {
+          const pendingStudy = getPendingWriteIds('study_session', uid);
+          const studyMerge = mergeRemoteTimestampedEntities(
+            studySessionsRef.current,
+            cloudData.studySessions,
+            synced,
+            pendingStudy,
+            'study_session',
+            true,
+            deletions
+          );
+          studyMerge.merged.sort((a, b) => b.startTimestamp - a.startTimestamp);
+          setStudySessions(studyMerge.merged);
+          studySessionsRef.current = studyMerge.merged;
+          Storage.saveStudySessions(studyMerge.merged, uid);
+          Storage.markSynced(studyMerge.merged.map((s) => s.id), uid);
+          studyMerge.newToUpload.forEach((s) => newUploadOps.push(syncStudySessionToCloud(uid, s)));
+        }
+
+        const syncTimerRes = await fetchActiveStudyTimerFromServer(uid);
+        reconcileActiveStudyTimerFromCloud(
+          uid,
+          syncTimerRes.fetched ? syncTimerRes.timer : cloudData.activeStudyTimer,
+          syncTimerRes.fetched,
+          deletions,
+          studySessionsRef.current
+        );
+
         if (newUploadOps.length > 0) {
           await Promise.allSettled(newUploadOps);
         }
@@ -2554,7 +2720,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }, [showToast, broadcastLocalChange]);
+  }, [showToast, broadcastLocalChange, reconcileActiveStudyTimerFromCloud]);
 
   // Pull latest data from Gmail cloud
   const pullFromCloud = useCallback(async () => {
@@ -2620,6 +2786,23 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           Storage.saveSettings(rawCloudData.settings);
         }
 
+        if (Array.isArray(rawCloudData.studySessions)) {
+          setStudySessions(rawCloudData.studySessions);
+          studySessionsRef.current = rawCloudData.studySessions;
+          Storage.saveStudySessions(rawCloudData.studySessions, userRef.current.uid);
+        }
+
+        const pullTimerRes = await fetchActiveStudyTimerFromServer(userRef.current.uid);
+        reconcileActiveStudyTimerFromCloud(
+          userRef.current.uid,
+          pullTimerRes.fetched ? pullTimerRes.timer : rawCloudData.activeStudyTimer,
+          pullTimerRes.fetched,
+          rawCloudData.deletions,
+          Array.isArray(rawCloudData.studySessions)
+            ? rawCloudData.studySessions
+            : studySessionsRef.current
+        );
+
         Storage.markSynced(
           [
             ...cleanHabits.map((h) => h.id),
@@ -2627,6 +2810,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             ...sortedTodos.map((t) => t.id),
             ...(Array.isArray(rawCloudData.goals) ? rawCloudData.goals.map((g) => g.id) : []),
             ...(Array.isArray(rawCloudData.sleepLogs) ? rawCloudData.sleepLogs.map((s) => s.id) : []),
+            ...(Array.isArray(rawCloudData.studySessions) ? rawCloudData.studySessions.map((s) => s.id) : []),
           ],
           userRef.current.uid
         );
@@ -2653,7 +2837,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }, [showToast]);
+  }, [showToast, reconcileActiveStudyTimerFromCloud]);
 
   // Sync theme
   useEffect(() => {
@@ -4280,8 +4464,19 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     const sessionsToDelete = studySessionsRef.current;
     const stopwatchToDelete = stopwatchRecordsRef.current;
     const notesToDelete = studyNotesRef.current;
+    const activeTimerToDelete = activeStudyTimerRef.current;
 
     Storage.clearAllData();
+    if (activeTimerToDelete) {
+      const tombstoneId = getActiveStudyTimerTombstoneId(activeTimerToDelete.sessionId);
+      Storage.markDeleted(tombstoneId);
+      deletionsRef.current.set(tombstoneId, new Date().toISOString());
+    }
+    notesToDelete.forEach((n) => {
+      n.attachments?.forEach((att) => {
+        deleteStudyAttachmentFile(att.storagePath).catch(() => {});
+      });
+    });
     setHabits([]);
     setCompletions([]);
     setTodos([]);
@@ -4309,7 +4504,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       goals.forEach((g) => deleteGoalFromCloud(uid, g.id));
       sleepLogs.forEach((s) => deleteSleepLogFromCloud(uid, s.id));
       sessionsToDelete.forEach((s) => deleteStudySessionFromCloud(uid, s.id));
-      syncActiveStudyTimerToCloud(uid, null).catch(() => {});
+      syncActiveStudyTimerToCloud(uid, null, true, activeTimerToDelete?.sessionId).catch(() => {});
       stopwatchToDelete.forEach((r) => deleteStopwatchRecordFromCloud(uid, r.id));
       notesToDelete.forEach((n) => deleteStudyNoteFromCloud(uid, n.id));
     }
@@ -5630,7 +5825,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       };
 
       persistActiveStudyTimer(timerState);
-      syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, timerState));
+      syncToCloudNow(async (activeUid) => {
+        await syncActiveStudyTimerToCloud(activeUid, timerState);
+        Storage.markSynced([timerState.sessionId], activeUid);
+      });
 
       showToast({
         type: 'success',
@@ -5669,6 +5867,15 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       ) {
         return;
       }
+      const tombstoneId = getActiveStudyTimerTombstoneId(current.sessionId);
+      if (
+        deletionsRef.current.has(tombstoneId) ||
+        Storage.getDeletedIds().has(tombstoneId) ||
+        studySessionsRef.current.some((s) => s.id === current.sessionId)
+      ) {
+        persistActiveStudyTimer(null);
+        return;
+      }
       const nowMs = Date.now();
       const elapsed = computeActiveStudyElapsedMs(current, nowMs);
       if (elapsed >= current.targetDurationMinutes * 60000) {
@@ -5678,7 +5885,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           updatedAt: new Date(nowMs).toISOString(),
         };
         persistActiveStudyTimer(updated);
-        syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, updated));
+        syncToCloudNow(async (activeUid) => {
+          await syncActiveStudyTimerToCloud(activeUid, updated);
+          Storage.markSynced([updated.sessionId], activeUid);
+        });
 
         playNotificationSound();
         window.setTimeout(() => playNotificationSound(), 220);
@@ -5738,7 +5948,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       updatedAt: new Date(nowMs).toISOString(),
     };
     persistActiveStudyTimer(updated);
-    syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, updated));
+    syncToCloudNow(async (activeUid) => {
+      await syncActiveStudyTimerToCloud(activeUid, updated);
+      Storage.markSynced([updated.sessionId], activeUid);
+    });
   }, [persistActiveStudyTimer, syncToCloudNow]);
 
   const resumeStudyTimer = useCallback(() => {
@@ -5758,7 +5971,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       updatedAt: new Date(nowMs).toISOString(),
     };
     persistActiveStudyTimer(updated);
-    syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, updated));
+    syncToCloudNow(async (activeUid) => {
+      await syncActiveStudyTimerToCloud(activeUid, updated);
+      Storage.markSynced([updated.sessionId], activeUid);
+    });
   }, [persistActiveStudyTimer, syncToCloudNow]);
 
   const updateActiveStudyTimerNotes = useCallback(
@@ -5771,7 +5987,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         updatedAt: new Date().toISOString(),
       };
       persistActiveStudyTimer(updated);
-      syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, updated));
+      syncToCloudNow(async (activeUid) => {
+        await syncActiveStudyTimerToCloud(activeUid, updated);
+        Storage.markSynced([updated.sessionId], activeUid);
+      });
     },
     [persistActiveStudyTimer, syncToCloudNow]
   );
@@ -5815,16 +6034,33 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         updatedAt: nowIso,
       };
 
+      const timerTombstoneId = getActiveStudyTimerTombstoneId(current.sessionId);
+      // Mark ONLY the timer_ tombstone so completed StudySession(id === current.sessionId) is never suppressed
       Storage.unmarkDeleted(session.id);
+      Storage.markDeleted(timerTombstoneId);
+      deletionsRef.current.set(timerTombstoneId, nowIso);
+
       const nextSessions = [session, ...studySessionsRef.current].sort(
         (a, b) => b.startTimestamp - a.startTimestamp
       );
       persistStudySessions(nextSessions);
       persistActiveStudyTimer(null);
+      broadcastLocalChange();
 
       syncToCloudNow(async (activeUid) => {
-        await syncStudySessionToCloud(activeUid, session);
-        await syncActiveStudyTimerToCloud(activeUid, null);
+        const [clearRes, saveRes] = await Promise.allSettled([
+          syncActiveStudyTimerToCloud(activeUid, null, true, current.sessionId),
+          syncStudySessionToCloud(activeUid, session),
+        ]);
+        if (saveRes.status === 'fulfilled') {
+          Storage.markSynced([session.id], activeUid);
+        }
+        if (clearRes.status === 'rejected') {
+          throw clearRes.reason;
+        }
+        if (saveRes.status === 'rejected') {
+          throw saveRes.reason;
+        }
       });
 
       const mins = Math.max(1, Math.round(actualDurationMs / 60000));
@@ -5835,20 +6071,27 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       });
       return session;
     },
-    [persistStudySessions, persistActiveStudyTimer, syncToCloudNow, showToast]
+    [persistStudySessions, persistActiveStudyTimer, syncToCloudNow, broadcastLocalChange, showToast]
   );
 
   const cancelStudyTimer = useCallback(() => {
     const current = activeStudyTimerRef.current;
     if (!current) return;
+    const nowIso = new Date().toISOString();
+    const timerTombstoneId = getActiveStudyTimerTombstoneId(current.sessionId);
+    Storage.markDeleted(timerTombstoneId);
+    deletionsRef.current.set(timerTombstoneId, nowIso);
     persistActiveStudyTimer(null);
-    syncToCloudNow((activeUid) => syncActiveStudyTimerToCloud(activeUid, null));
+    broadcastLocalChange();
+    syncToCloudNow((activeUid) =>
+      syncActiveStudyTimerToCloud(activeUid, null, true, current.sessionId)
+    );
     showToast({
       type: 'info',
       title: 'Study Session Cancelled',
       message: 'Active study timer discarded without logging to analytics.',
     });
-  }, [persistActiveStudyTimer, syncToCloudNow, showToast]);
+  }, [persistActiveStudyTimer, syncToCloudNow, broadcastLocalChange, showToast]);
 
   const deleteStudySession = useCallback(
     (id: string) => {

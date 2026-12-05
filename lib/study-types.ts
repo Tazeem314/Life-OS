@@ -133,6 +133,7 @@ export interface StudyNoteAttachment {
   sizeBytes: number;
   storagePath: string;
   downloadUrl: string;
+  storageLocation?: 'cloud' | 'local';
   uploadedAt: string; // ISO
 }
 

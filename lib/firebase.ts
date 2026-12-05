@@ -46,8 +46,11 @@ export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfi
 // Initialize Authentication
 export const auth = getAuth(app);
 
-// Initialize Cloud Storage
+// Initialize Cloud Storage with bounded retry timers so unprovisioned buckets
+// or blocked network calls fail fast instead of stalling for 10 minutes.
 export const storage = getStorage(app);
+storage.maxUploadRetryTime = 15000;
+storage.maxOperationRetryTime = 15000;
 
 // Suppress transient warning noise while preserving genuine Firestore error logs
 try {

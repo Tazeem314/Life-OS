@@ -106,21 +106,56 @@ export default function RootLayout({children}: {children: React.ReactNode}) {
                       (typeof stack === 'string' && stack.indexOf('chrome-extension://') !== -1)
                     );
                   };
+                  var triggerChunkRecovery = function() {
+                    try {
+                      var key = 'lifeos_chunk_reload_at';
+                      var now = Date.now();
+                      var last = Number(sessionStorage.getItem(key) || '0');
+                      if (!last || now - last > 30000) {
+                        sessionStorage.setItem(key, String(now));
+                        window.location.reload();
+                      }
+                    } catch (e) {}
+                  };
                   window.addEventListener('error', function(event) {
                     if (event && isExtensionError(event.filename, event.error && event.error.stack)) {
                       event.preventDefault();
                       if (typeof event.stopImmediatePropagation === 'function') {
                         event.stopImmediatePropagation();
                       }
+                      return;
+                    }
+                    var msg = event && typeof event.message === 'string' ? event.message : '';
+                    var file = event && typeof event.filename === 'string' ? event.filename : '';
+                    var isNextChunkFile = file.indexOf('/_next/static/') !== -1;
+                    var isStaleHtmlSyntax =
+                      msg.indexOf("Unexpected token '<'") !== -1 ||
+                      msg.indexOf('ChunkLoadError') !== -1 ||
+                      msg.indexOf('Loading chunk') !== -1;
+                    if (isStaleHtmlSyntax && (isNextChunkFile || file === '' || file.indexOf(window.location.origin) === 0)) {
+                      event.preventDefault();
+                      triggerChunkRecovery();
                     }
                   }, true);
                   window.addEventListener('unhandledrejection', function(event) {
-                    var stack = event && event.reason && event.reason.stack;
+                    var reason = event && event.reason;
+                    var stack = reason && reason.stack;
                     if (isExtensionError('', stack)) {
                       event.preventDefault();
                       if (typeof event.stopImmediatePropagation === 'function') {
                         event.stopImmediatePropagation();
                       }
+                      return;
+                    }
+                    var rMsg = reason && typeof reason.message === 'string' ? reason.message : '';
+                    var rName = reason && typeof reason.name === 'string' ? reason.name : '';
+                    if (
+                      rName === 'ChunkLoadError' ||
+                      rMsg.indexOf('Loading chunk') !== -1 ||
+                      rMsg.indexOf('Failed to fetch dynamically imported module') !== -1
+                    ) {
+                      event.preventDefault();
+                      triggerChunkRecovery();
                     }
                   }, true);
                 } catch (e) {}

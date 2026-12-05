@@ -8,14 +8,18 @@ import {
   StudyNoteAttachment,
   StudyNoteVideoLink,
 } from '@/lib/types';
+import { parseVideoLinkUrl } from '@/lib/study-service';
 import {
-  formatFileSize,
-  parseVideoLinkUrl,
-} from '@/lib/study-service';
-import {
-  uploadStudyAttachment,
+  uploadStudyAttachmentDetailed,
   deleteStudyAttachmentFile,
+  UploadCancelledError,
 } from '@/lib/study-storage-service';
+import {
+  StudyDocumentRow,
+  StudyImageCard,
+  StudyImageLightbox,
+  StudyVideoCard,
+} from './StudyAttachmentMedia';
 import { MarkdownPreview } from './MarkdownPreview';
 import { ConfirmDialog } from '@/components/modals/ConfirmDialog';
 import {
@@ -42,7 +46,6 @@ import {
   Edit3,
   Image as ImageIcon,
   File as FileIcon,
-  Video,
   Youtube,
   ExternalLink,
   X,
@@ -50,6 +53,7 @@ import {
   Tag,
   Loader2,
   FolderOpen,
+  HardDrive,
 } from 'lucide-react';
 
 type EditorMode = 'split' | 'write' | 'preview';
@@ -175,8 +179,16 @@ export function StudyNotesView() {
   const [customSubjectInput, setCustomSubjectInput] = useState('');
 
   // Attachment & Video upload states
-  const [uploadProgress, setUploadProgress] = useState<{ kind: string; pct: number } | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    kind: 'image' | 'document' | 'video';
+    fileName: string;
+    pct: number;
+    stage: 'cloud' | 'local';
+    currentIndex: number;
+    totalFiles: number;
+  } | null>(null);
   const [uploadError, setUploadError] = useState<string>('');
+  const [localStorageNotice, setLocalStorageNotice] = useState<string>('');
   const [videoUrlInput, setVideoUrlInput] = useState('');
   const [videoTitleInput, setVideoTitleInput] = useState('');
   const [videoLinkError, setVideoLinkError] = useState('');
@@ -190,6 +202,23 @@ export function StudyNotesView() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const draftRef = useRef<NoteDraftState>(draft);
+  const studyNotesRef = useRef<StudyNote[]>(studyNotes);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    studyNotesRef.current = studyNotes;
+  }, [studyNotes]);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
 
   const currentSignature = makeSignature({
     title: draft.title,
@@ -423,51 +452,168 @@ export function StudyNotesView() {
     setTagInput('');
   };
 
+  const handleCancelUpload = () => {
+    if (uploadAbortRef.current) {
+      uploadAbortRef.current.abort();
+      uploadAbortRef.current = null;
+    }
+    setUploadProgress(null);
+    showToast({
+      type: 'info',
+      title: 'Upload Cancelled',
+      message: 'File upload was cancelled.',
+    });
+  };
+
   const handleUploadFiles = async (
-    files: FileList | null,
+    pickedFiles: File[],
     kind: 'image' | 'document' | 'video'
   ) => {
-    if (!files || files.length === 0) return;
+    if (!pickedFiles || pickedFiles.length === 0) return;
     setUploadError('');
-    if (!user?.uid) {
-      setUploadError('Please sign in with Google in the top bar before uploading files to Cloud Storage.');
-      return;
-    }
+
+    const targetNoteId = draftRef.current.id;
+    const targetIsNew = draftRef.current.isNew;
+
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
 
     const uploadedList: StudyNoteAttachment[] = [];
-    for (const file of Array.from(files)) {
+    const errors: string[] = [];
+    let localFallbackCount = 0;
+    let lastFallbackReason = '';
+    let wasCancelled = false;
+
+    for (let i = 0; i < pickedFiles.length; i++) {
+      if (controller.signal.aborted) {
+        wasCancelled = true;
+        break;
+      }
+      const file = pickedFiles[i];
       try {
-        setUploadProgress({ kind, pct: 0 });
-        const att = await uploadStudyAttachment(user.uid, draft.id, file, kind, (pct) => {
-          setUploadProgress({ kind, pct });
+        setUploadProgress({
+          kind,
+          fileName: file.name || `${kind}_${i + 1}`,
+          pct: 0,
+          stage: user?.uid ? 'cloud' : 'local',
+          currentIndex: i + 1,
+          totalFiles: pickedFiles.length,
         });
-        uploadedList.push(att);
-      } catch (err: any) {
-        setUploadError(err?.message || `Failed to upload ${file.name}.`);
+        const { attachment, fallbackReason } = await uploadStudyAttachmentDetailed(
+          user?.uid,
+          targetNoteId,
+          file,
+          kind,
+          {
+            signal: controller.signal,
+            onProgress: (pct, stage) => {
+              setUploadProgress({
+                kind,
+                fileName: file.name || `${kind}_${i + 1}`,
+                pct,
+                stage,
+                currentIndex: i + 1,
+                totalFiles: pickedFiles.length,
+              });
+            },
+          }
+        );
+        uploadedList.push(attachment);
+        if (attachment.storageLocation === 'local') {
+          localFallbackCount += 1;
+          if (fallbackReason) lastFallbackReason = fallbackReason;
+        }
+      } catch (err: unknown) {
+        if (err instanceof UploadCancelledError || controller.signal.aborted) {
+          wasCancelled = true;
+          break;
+        }
+        const message = err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
+        errors.push(message);
       }
     }
 
+    if (uploadAbortRef.current === controller) {
+      uploadAbortRef.current = null;
+    }
     setUploadProgress(null);
 
+    if (errors.length > 0) {
+      setUploadError(errors.join(' '));
+    }
+
     if (uploadedList.length > 0) {
-      const nextAttachments = [...draft.attachments, ...uploadedList];
-      setDraft((prev) => ({
-        ...prev,
-        attachments: nextAttachments,
-      }));
-      syncMediaToSavedNote(nextAttachments, draft.videoLinks);
-      showToast({
-        type: 'success',
-        title: 'File Uploaded',
-        message: `${uploadedList.length} ${kind}${uploadedList.length > 1 ? 's' : ''} attached.`,
-      });
+      if (!targetIsNew) {
+        const savedNote = studyNotesRef.current.find((n) => n.id === targetNoteId);
+        const baseAttachments =
+          savedNote?.attachments ??
+          (draftRef.current.id === targetNoteId ? draftRef.current.attachments : []);
+        const mergedAttachments = [...baseAttachments, ...uploadedList];
+        updateStudyNote(targetNoteId, { attachments: mergedAttachments });
+
+        setDraft((prev) => {
+          if (prev.id !== targetNoteId) return prev;
+          const next = { ...prev, attachments: mergedAttachments };
+          return {
+            ...next,
+            savedSignature: makeSignature({
+              title: prev.title,
+              subject: prev.subject,
+              contentMarkdown: prev.contentMarkdown,
+              tags: prev.tags,
+              isPinned: prev.isPinned,
+              isFavorite: prev.isFavorite,
+              attachments: mergedAttachments,
+              videoLinks: prev.videoLinks,
+            }),
+          };
+        });
+      } else {
+        setDraft((prev) => {
+          if (prev.id !== targetNoteId) return prev;
+          return {
+            ...prev,
+            attachments: [...prev.attachments, ...uploadedList],
+          };
+        });
+      }
+
+      if (localFallbackCount > 0) {
+        setLocalStorageNotice(
+          lastFallbackReason ||
+            'Cloud Storage is not enabled on this project yet, so uploaded files are stored safely on this device.'
+        );
+        showToast({
+          type: 'success',
+          title: 'Saved on This Device',
+          message: `${uploadedList.length} ${kind}${uploadedList.length > 1 ? 's' : ''} attached and ready to play on this device.`,
+        });
+      } else if (!wasCancelled) {
+        showToast({
+          type: 'success',
+          title: 'File Uploaded',
+          message: `${uploadedList.length} ${kind}${uploadedList.length > 1 ? 's' : ''} uploaded and synced to cloud.`,
+        });
+      }
     }
   };
 
   const handleRemoveAttachment = async (att: StudyNoteAttachment) => {
-    const nextAttachments = draft.attachments.filter((a) => a.id !== att.id);
-    setDraft((prev) => ({ ...prev, attachments: nextAttachments }));
-    syncMediaToSavedNote(nextAttachments, draft.videoLinks);
+    const current = draftRef.current;
+    const nextAttachments = current.attachments.filter((a) => a.id !== att.id);
+    setDraft((prev) => {
+      if (prev.id !== current.id) return prev;
+      return {
+        ...prev,
+        attachments: prev.attachments.filter((a) => a.id !== att.id),
+      };
+    });
+    if (!current.isNew) {
+      updateStudyNote(current.id, {
+        attachments: nextAttachments,
+        videoLinks: current.videoLinks,
+      });
+    }
     await deleteStudyAttachmentFile(att.storagePath);
   };
 
@@ -915,7 +1061,7 @@ export function StudyNotesView() {
                   Attachments &amp; Video References
                 </h3>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Images (10 MB max), Documents (20 MB max), Direct Videos (50 MB max), or YouTube / Web Video URLs
+                  Images (10 MB max), Documents (20 MB max), Videos (50 MB cloud / 150 MB on device), or YouTube / Web Video URLs
                 </p>
               </div>
 
@@ -923,12 +1069,13 @@ export function StudyNotesView() {
                 <input
                   ref={imageInputRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                  accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif"
                   multiple
                   className="hidden"
                   onChange={(e) => {
-                    handleUploadFiles(e.target.files, 'image');
+                    const picked = e.target.files ? Array.from(e.target.files) : [];
                     e.target.value = '';
+                    handleUploadFiles(picked, 'image');
                   }}
                 />
                 <button
@@ -944,12 +1091,13 @@ export function StudyNotesView() {
                 <input
                   ref={docInputRef}
                   type="file"
-                  accept=".pdf,.txt,.md,.doc,.docx,.ppt,.pptx"
+                  accept=".pdf,.txt,.md,.doc,.docx,.ppt,.pptx,application/pdf,text/plain"
                   multiple
                   className="hidden"
                   onChange={(e) => {
-                    handleUploadFiles(e.target.files, 'document');
+                    const picked = e.target.files ? Array.from(e.target.files) : [];
                     e.target.value = '';
+                    handleUploadFiles(picked, 'document');
                   }}
                 />
                 <button
@@ -965,11 +1113,13 @@ export function StudyNotesView() {
                 <input
                   ref={videoInputRef}
                   type="file"
-                  accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+                  accept="video/*,.mp4,.webm,.mov,.m4v,.3gp,.3g2,.mkv,.avi,.ogv,.mpeg,.mpg"
+                  multiple
                   className="hidden"
                   onChange={(e) => {
-                    handleUploadFiles(e.target.files, 'video');
+                    const picked = e.target.files ? Array.from(e.target.files) : [];
                     e.target.value = '';
+                    handleUploadFiles(picked, 'video');
                   }}
                 />
                 <button
@@ -986,31 +1136,74 @@ export function StudyNotesView() {
 
             {!user && (
               <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-800 dark:text-amber-300">
-                Sign in with Google to upload images, documents, and videos to Cloud Storage. Markdown notes and video links work offline in Guest mode.
+                Guest mode: uploaded images, documents, and videos are stored locally on this device. Sign in with Google to sync notes across devices.
+              </div>
+            )}
+
+            {localStorageNotice && (
+              <div className="p-2.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2">
+                <span className="flex items-start gap-1.5">
+                  <HardDrive className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {localStorageNotice} Files marked <strong>This device</strong> stay saved here across reloads and play offline.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLocalStorageNotice('')}
+                  aria-label="Dismiss notice"
+                  className="text-amber-700 dark:text-amber-300 hover:opacity-75 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
 
             {uploadProgress && (
-              <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 space-y-1.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-sky-700 dark:text-sky-300">
-                  <span className="flex items-center gap-1.5">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Uploading {uploadProgress.kind}...
+              <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-sky-700 dark:text-sky-300">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">
+                      {uploadProgress.stage === 'local' ? 'Saving' : 'Uploading'}{' '}
+                      {uploadProgress.kind}
+                      {uploadProgress.totalFiles > 1
+                        ? ` (${uploadProgress.currentIndex}/${uploadProgress.totalFiles})`
+                        : ''}
+                      : {uploadProgress.fileName}
+                    </span>
                   </span>
-                  <span className="font-mono tabular-nums">{uploadProgress.pct}%</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono tabular-nums">{uploadProgress.pct}%</span>
+                    <button
+                      type="button"
+                      onClick={handleCancelUpload}
+                      className="px-2 py-0.5 rounded-md bg-white/80 dark:bg-zinc-900/80 border border-sky-300 dark:border-sky-700 text-[11px] font-semibold text-sky-800 dark:text-sky-200 hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 dark:hover:bg-rose-950/50 dark:hover:text-rose-300 transition cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
-                <div className="w-full h-1.5 bg-sky-100 dark:bg-sky-900 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-sky-600 transition-all duration-150"
-                    style={{ width: `${uploadProgress.pct}%` }}
-                  />
-                </div>
+                <progress
+                  value={uploadProgress.pct}
+                  max={100}
+                  aria-label={`Upload progress ${uploadProgress.pct}%`}
+                  className="w-full h-1.5 rounded-full overflow-hidden accent-sky-600 [&::-webkit-progress-bar]:bg-sky-100 dark:[&::-webkit-progress-bar]:bg-sky-900 [&::-webkit-progress-value]:bg-sky-600 [&::-moz-progress-bar]:bg-sky-600"
+                />
               </div>
             )}
 
             {uploadError && (
-              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-                {uploadError}
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 flex items-start justify-between gap-2">
+                <span>{uploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadError('')}
+                  aria-label="Dismiss error"
+                  className="hover:opacity-75 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
 
@@ -1058,29 +1251,12 @@ export function StudyNotesView() {
                 </h4>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
                   {imageAttachments.map((att) => (
-                    <div
+                    <StudyImageCard
                       key={att.id}
-                      className="group relative rounded-xl overflow-hidden border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 aspect-video"
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={att.downloadUrl}
-                        alt={att.fileName}
-                        onClick={() => setLightboxImage(att)}
-                        className="w-full h-full object-cover cursor-pointer hover:scale-105 transition-transform"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveAttachment(att)}
-                        aria-label={`Remove ${att.fileName}`}
-                        className="absolute top-1.5 right-1.5 p-1 rounded-lg bg-black/70 text-white hover:bg-rose-600 transition cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                      <div className="absolute bottom-0 inset-x-0 bg-black/60 text-white text-[10px] px-2 py-0.5 truncate">
-                        {att.fileName} ({formatFileSize(att.sizeBytes)})
-                      </div>
-                    </div>
+                      att={att}
+                      onOpenLightbox={setLightboxImage}
+                      onRemove={handleRemoveAttachment}
+                    />
                   ))}
                 </div>
               </div>
@@ -1094,39 +1270,11 @@ export function StudyNotesView() {
                 </h4>
                 <div className="space-y-1.5">
                   {documentAttachments.map((att) => (
-                    <div
+                    <StudyDocumentRow
                       key={att.id}
-                      className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <FileIcon className="w-4 h-4 text-indigo-500 shrink-0" />
-                        <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
-                          {att.fileName}
-                        </span>
-                        <span className="text-[11px] font-mono text-zinc-400 shrink-0">
-                          {formatFileSize(att.sizeBytes)}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <a
-                          href={att.downloadUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-sky-600 dark:text-sky-400 font-semibold hover:bg-sky-50 dark:hover:bg-sky-950/40"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Open</span>
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAttachment(att)}
-                          className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-600 cursor-pointer"
-                          aria-label={`Remove ${att.fileName}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
+                      att={att}
+                      onRemove={handleRemoveAttachment}
+                    />
                   ))}
                 </div>
               </div>
@@ -1189,30 +1337,11 @@ export function StudyNotesView() {
                   ))}
 
                   {videoAttachments.map((att) => (
-                    <div
+                    <StudyVideoCard
                       key={att.id}
-                      className="p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-200/80 dark:border-zinc-800 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 truncate flex items-center gap-1.5">
-                          <Video className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                          {att.fileName} ({formatFileSize(att.sizeBytes)})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAttachment(att)}
-                          className="p-1 text-zinc-400 hover:text-rose-600 cursor-pointer"
-                          aria-label={`Remove ${att.fileName}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                      <video
-                        controls
-                        src={att.downloadUrl}
-                        className="w-full rounded-xl max-h-60 bg-black"
-                      />
-                    </div>
+                      att={att}
+                      onRemove={handleRemoveAttachment}
+                    />
                   ))}
                 </div>
               </div>
@@ -1222,35 +1351,7 @@ export function StudyNotesView() {
       </div>
 
       {/* Image Lightbox Modal */}
-      {lightboxImage && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs"
-          onClick={() => setLightboxImage(null)}
-        >
-          <div
-            className="relative max-w-4xl max-h-[90vh] flex flex-col items-center gap-2"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              type="button"
-              onClick={() => setLightboxImage(null)}
-              className="self-end p-2 rounded-full bg-zinc-900/80 text-white hover:bg-zinc-800 cursor-pointer"
-              aria-label="Close image preview"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={lightboxImage.downloadUrl}
-              alt={lightboxImage.fileName}
-              className="max-h-[80vh] w-auto rounded-2xl object-contain shadow-2xl"
-            />
-            <p className="text-xs text-zinc-200">
-              {lightboxImage.fileName} ({formatFileSize(lightboxImage.sizeBytes)})
-            </p>
-          </div>
-        </div>
-      )}
+      <StudyImageLightbox att={lightboxImage} onClose={() => setLightboxImage(null)} />
 
       {/* Unsaved Changes Navigation Guard */}
       <ConfirmDialog

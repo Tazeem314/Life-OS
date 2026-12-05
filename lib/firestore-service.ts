@@ -11,6 +11,7 @@ import {
   getDocs,
   getDocsFromServer,
   getDoc,
+  getDocFromServer,
   query,
   where,
   limit,
@@ -266,7 +267,12 @@ export async function flushPendingCloudWrites(userId: string): Promise<void> {
             await syncActiveStudyTimerToCloud(userId, item.data ?? null, false);
             break;
           case 'active_study_timer_delete':
-            await syncActiveStudyTimerToCloud(userId, null, false);
+            await syncActiveStudyTimerToCloud(
+              userId,
+              null,
+              false,
+              typeof item.data?.clearedSessionId === 'string' ? item.data.clearedSessionId : undefined
+            );
             break;
           case 'stopwatch_record':
             if (item.data) await syncStopwatchRecordToCloud(userId, item.data, false);
@@ -869,27 +875,53 @@ export async function deleteStudySessionFromCloud(
   }
 }
 
+/**
+ * Distinct deletion tombstone ID for active study timer documents.
+ * Uses a `timer_` prefix so clearing a finished timer NEVER collides with
+ * or suppresses the completed StudySession that shares the same `sessionId`.
+ */
+export function getActiveStudyTimerTombstoneId(sessionId: string): string {
+  return `timer_${sessionId}`;
+}
+
 export async function syncActiveStudyTimerToCloud(
   userId: string,
   timer: ActiveStudyTimerState | null,
-  shouldQueue = true
+  shouldQueue = true,
+  clearedSessionId?: string
 ): Promise<void> {
   if (shouldQueue) {
-    queuePendingWrite({
-      type: timer ? 'active_study_timer' : 'active_study_timer_delete',
-      id: 'active_study_timer',
-      data: timer,
-      timestamp: Date.now(),
-    });
+    queuePendingWrite(
+      {
+        type: timer ? 'active_study_timer' : 'active_study_timer_delete',
+        id: 'active_study_timer',
+        data: timer ? timer : clearedSessionId ? { clearedSessionId } : null,
+        timestamp: Date.now(),
+      },
+      userId
+    );
   }
   try {
     const timerRef = doc(db, 'users', userId, 'studyRuntime', 'activeTimer');
     if (timer) {
       await setDoc(timerRef, cleanForFirestore(timer));
-      if (shouldQueue) removePendingWrite('active_study_timer', 'active_study_timer');
+      if (shouldQueue) removePendingWrite('active_study_timer', 'active_study_timer', userId);
     } else {
-      await deleteDoc(timerRef);
-      if (shouldQueue) removePendingWrite('active_study_timer_delete', 'active_study_timer');
+      if (clearedSessionId) {
+        const tombstoneId = getActiveStudyTimerTombstoneId(clearedSessionId);
+        const delRef = doc(db, 'users', userId, 'deletions', tombstoneId);
+        const batch = writeBatch(db);
+        batch.delete(timerRef);
+        batch.set(
+          delRef,
+          { id: tombstoneId, type: 'active_study_timer', deletedAt: new Date().toISOString() },
+          { merge: true }
+        );
+        await batch.commit();
+      } else {
+        await deleteDoc(timerRef);
+      }
+      if (shouldQueue) removePendingWrite('active_study_timer_delete', 'active_study_timer', userId);
     }
   } catch (error) {
     handleFirestoreError(
@@ -897,6 +929,25 @@ export async function syncActiveStudyTimerToCloud(
       timer ? OperationType.WRITE : OperationType.DELETE,
       `users/${userId}/studyRuntime/activeTimer`
     );
+  }
+}
+
+/**
+ * Authoritative server fetch for the active study timer (bypasses local IndexedDB cache).
+ * Used when a mobile device wakes from sleep, regains focus, reconnects, or runs manual sync.
+ */
+export async function fetchActiveStudyTimerFromServer(
+  userId: string
+): Promise<{ fetched: boolean; timer: ActiveStudyTimerState | null }> {
+  if (!userId) return { fetched: false, timer: null };
+  try {
+    const snap = await getDocFromServer(doc(db, 'users', userId, 'studyRuntime', 'activeTimer'));
+    return {
+      fetched: true,
+      timer: snap.exists() ? (snap.data() as ActiveStudyTimerState) : null,
+    };
+  } catch {
+    return { fetched: false, timer: null };
   }
 }
 
