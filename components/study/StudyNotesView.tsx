@@ -528,7 +528,15 @@ export function StudyNotesView() {
           wasCancelled = true;
           break;
         }
-        const message = err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
+        const raw = err instanceof Error ? err.message : '';
+        const isRawFirebaseSdkMsg =
+          raw.includes('Firebase Storage:') ||
+          raw.includes('(storage/') ||
+          raw.includes('error payload');
+        const message =
+          !raw || isRawFirebaseSdkMsg
+            ? `Could not attach "${file.name}". Please try again.`
+            : raw;
         errors.push(message);
       }
     }
@@ -581,7 +589,7 @@ export function StudyNotesView() {
       if (localFallbackCount > 0) {
         setLocalStorageNotice(
           lastFallbackReason ||
-            'Cloud Storage is not enabled on this project yet, so uploaded files are stored safely on this device.'
+            'Cloud media sync is not enabled yet, so this file was saved directly on this device.'
         );
         showToast({
           type: 'success',
@@ -1141,9 +1149,9 @@ export function StudyNotesView() {
             )}
 
             {localStorageNotice && (
-              <div className="p-2.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2">
-                <span className="flex items-start gap-1.5">
-                  <HardDrive className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="p-2.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-900/60 text-[11px] text-sky-900 dark:text-sky-200 flex items-start justify-between gap-2">
+                <span className="flex items-start gap-1.5 leading-relaxed">
+                  <HardDrive className="w-3.5 h-3.5 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
                   <span>
                     {localStorageNotice} Files marked <strong>This device</strong> stay saved here across reloads and play offline.
                   </span>
@@ -1152,7 +1160,7 @@ export function StudyNotesView() {
                   type="button"
                   onClick={() => setLocalStorageNotice('')}
                   aria-label="Dismiss notice"
-                  className="text-amber-700 dark:text-amber-300 hover:opacity-75 cursor-pointer shrink-0"
+                  className="text-sky-700 dark:text-sky-300 hover:opacity-75 cursor-pointer shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1372,7 +1380,7 @@ export function StudyNotesView() {
       <ConfirmDialog
         isOpen={Boolean(noteToDeleteId)}
         title="Delete Study Note?"
-        message="This will permanently delete this study note and any uploaded cloud attachments."
+        message="This will permanently delete this study note and any attached files."
         confirmText="Delete Note"
         isDestructive
         onConfirm={async () => {

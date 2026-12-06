@@ -14,10 +14,91 @@ export const MAX_LOCAL_VIDEO_BYTES = 150 * 1024 * 1024; // 150 MB (device-local 
 
 const INITIAL_STALL_TIMEOUT_MS = 8000;
 const MID_UPLOAD_STALL_TIMEOUT_MS = 20000;
-const BUCKET_COOLDOWN_MS = 5 * 60 * 1000;
+const BUCKET_PROBE_TIMEOUT_MS = 3500;
+const BUCKET_COOLDOWN_MS = 15 * 60 * 1000;
+const BUCKET_COOLDOWN_KEY = 'lifeos_cloud_storage_cooldown_v1';
+
+const FRIENDLY_BUCKET_UNAVAILABLE =
+  'Cloud media sync is not enabled yet, so this file was saved directly on this device.';
+const FRIENDLY_PERMISSION_UNAVAILABLE =
+  'Cloud media permissions are not active yet, so this file was saved directly on this device.';
+const FRIENDLY_NETWORK_UNAVAILABLE =
+  'Cloud upload could not be reached right now, so this file was saved directly on this device.';
+const FRIENDLY_QUOTA_UNAVAILABLE =
+  'Cloud media storage is full, so this file was saved directly on this device.';
 
 let cloudStorageUnavailableUntil = 0;
 let lastCloudUnavailableReason = '';
+
+function readCachedCloudCooldown(): { until: number; reason: string } | null {
+  const now = Date.now();
+  if (cloudStorageUnavailableUntil > now) {
+    return {
+      until: cloudStorageUnavailableUntil,
+      reason: lastCloudUnavailableReason || FRIENDLY_BUCKET_UNAVAILABLE,
+    };
+  }
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(BUCKET_COOLDOWN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { until?: number; reason?: string };
+    if (typeof parsed.until === 'number' && parsed.until > now) {
+      cloudStorageUnavailableUntil = parsed.until;
+      lastCloudUnavailableReason = parsed.reason || FRIENDLY_BUCKET_UNAVAILABLE;
+      return { until: cloudStorageUnavailableUntil, reason: lastCloudUnavailableReason };
+    }
+    window.sessionStorage.removeItem(BUCKET_COOLDOWN_KEY);
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return null;
+}
+
+function setCloudCooldown(reason: string): void {
+  const until = Date.now() + BUCKET_COOLDOWN_MS;
+  cloudStorageUnavailableUntil = until;
+  lastCloudUnavailableReason = reason;
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(BUCKET_COOLDOWN_KEY, JSON.stringify({ until, reason }));
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+/**
+ * Lightweight pre-flight check to detect an unprovisioned Firebase Storage bucket (HTTP 404)
+ * before invoking uploadBytesResumable, avoiding slow retries and noisy `(storage/unknown)` SDK errors.
+ * Note: An existing private bucket returns HTTP 401/403 (NOT 404), which returns `true`.
+ */
+async function probeCloudBucketAvailability(signal?: AbortSignal): Promise<'available' | 'missing' | 'unknown'> {
+  const bucket = storage.app.options.storageBucket;
+  if (!bucket || typeof fetch === 'undefined') return 'missing';
+
+  const probeController = new AbortController();
+  const timer = setTimeout(() => probeController.abort(), BUCKET_PROBE_TIMEOUT_MS);
+  const onUserAbort = () => probeController.abort();
+  signal?.addEventListener('abort', onUserAbort, { once: true });
+
+  try {
+    const res = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
+      { method: 'GET', signal: probeController.signal }
+    );
+    if (res.status === 404) return 'missing';
+    if (res.status === 200 || res.status === 401 || res.status === 403) return 'available';
+    return 'unknown';
+  } catch {
+    if (signal?.aborted) {
+      throw new UploadCancelledError();
+    }
+    return 'unknown';
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onUserAbort);
+  }
+}
 
 const ALLOWED_IMAGE_EXT = new Set([
   '.jpg',
@@ -189,9 +270,15 @@ function classifyCloudFailure(error: unknown): {
   reason: string;
   markBucketCooldown: boolean;
 } {
-  const err = error as { code?: string; message?: string; serverResponse?: string } | null;
+  const err = error as {
+    code?: string;
+    message?: string;
+    serverResponse?: string;
+    customData?: { serverResponse?: string };
+  } | null;
   const code = err?.code || '';
-  const msg = `${err?.message || ''} ${err?.serverResponse || ''}`.toLowerCase();
+  const serverResp = err?.customData?.serverResponse || err?.serverResponse || '';
+  const msg = `${err?.message || ''} ${serverResp}`.toLowerCase();
 
   if (
     code === 'storage/bucket-not-found' ||
@@ -201,30 +288,46 @@ function classifyCloudFailure(error: unknown): {
     msg.includes('does not exist')
   ) {
     return {
-      reason: 'Cloud Storage bucket is not enabled for this Firebase project yet.',
+      reason: FRIENDLY_BUCKET_UNAVAILABLE,
       markBucketCooldown: true,
     };
   }
   if (code === 'storage/unauthorized' || code === 'storage/unauthenticated') {
     return {
-      reason: 'Cloud Storage permission was denied (storage rules not deployed).',
+      reason: FRIENDLY_PERMISSION_UNAVAILABLE,
       markBucketCooldown: true,
     };
   }
-  if (msg.includes('cors') || msg.includes('preflight')) {
+  if (code === 'storage/quota-exceeded') {
     return {
-      reason: 'Cloud Storage blocked cross-origin upload (CORS not configured).',
+      reason: FRIENDLY_QUOTA_UNAVAILABLE,
       markBucketCooldown: true,
     };
   }
-  if (code === 'storage/retry-limit-exceeded' || msg.includes('timed out') || msg.includes('stalled')) {
+  if (
+    code === 'storage/unknown' ||
+    msg.includes('cors') ||
+    msg.includes('preflight') ||
+    msg.includes('error payload')
+  ) {
+    // Firebase Web SDK v12 reports missing-bucket 404s and CORS preflight blocks as `storage/unknown`.
     return {
-      reason: 'Cloud Storage upload did not respond in time.',
+      reason: FRIENDLY_BUCKET_UNAVAILABLE,
+      markBucketCooldown: true,
+    };
+  }
+  if (
+    code === 'storage/retry-limit-exceeded' ||
+    msg.includes('timed out') ||
+    msg.includes('stalled')
+  ) {
+    return {
+      reason: FRIENDLY_NETWORK_UNAVAILABLE,
       markBucketCooldown: true,
     };
   }
   return {
-    reason: err?.message || 'Cloud Storage is currently unavailable.',
+    reason: FRIENDLY_NETWORK_UNAVAILABLE,
     markBucketCooldown: false,
   };
 }
@@ -465,13 +568,29 @@ export async function uploadStudyAttachmentDetailed(
   }
 
   // If Cloud Storage recently returned 404/unauthorized/CORS/timeout, skip waiting and save locally immediately
-  if (Date.now() < cloudStorageUnavailableUntil) {
+  const cachedCooldown = readCachedCloudCooldown();
+  if (cachedCooldown) {
     return saveAttachmentLocally(
       attachmentId,
       file,
       kind,
       mimeType,
-      lastCloudUnavailableReason || 'Cloud Storage is not enabled for this project.',
+      cachedCooldown.reason,
+      onProgress,
+      signal
+    );
+  }
+
+  // Fast pre-flight probe detects an unprovisioned bucket (404) in ~150ms without triggering SDK errors
+  const bucketStatus = await probeCloudBucketAvailability(signal);
+  if (bucketStatus === 'missing') {
+    setCloudCooldown(FRIENDLY_BUCKET_UNAVAILABLE);
+    return saveAttachmentLocally(
+      attachmentId,
+      file,
+      kind,
+      mimeType,
+      FRIENDLY_BUCKET_UNAVAILABLE,
       onProgress,
       signal
     );
@@ -509,11 +628,9 @@ export async function uploadStudyAttachmentDetailed(
 
     const { reason, markBucketCooldown } = classifyCloudFailure(error);
     if (markBucketCooldown) {
-      cloudStorageUnavailableUntil = Date.now() + BUCKET_COOLDOWN_MS;
-      lastCloudUnavailableReason = reason;
+      setCloudCooldown(reason);
     }
 
-    console.warn(`Cloud Storage upload skipped, falling back to device storage: ${reason}`, error);
     return saveAttachmentLocally(attachmentId, file, kind, mimeType, reason, onProgress, signal);
   }
 }
@@ -545,10 +662,11 @@ export async function deleteStudyAttachmentFile(storagePath?: string): Promise<v
     if (
       code === 'storage/object-not-found' ||
       code === 'storage/bucket-not-found' ||
-      code === 'storage/project-not-found'
+      code === 'storage/project-not-found' ||
+      code === 'storage/unknown'
     ) {
       return;
     }
-    console.warn('Could not delete study attachment from storage:', error);
+    console.warn('Could not delete study attachment from storage:', code || 'unknown');
   }
 }
