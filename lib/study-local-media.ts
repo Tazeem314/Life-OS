@@ -18,9 +18,13 @@ export function isLocalStudyAttachmentPath(storagePath?: string): boolean {
 }
 
 export function extractLocalStudyMediaId(storagePath: string): string {
-  return storagePath.startsWith(LOCAL_IDB_PREFIX)
-    ? storagePath.slice(LOCAL_IDB_PREFIX.length)
-    : storagePath;
+  if (storagePath.startsWith(LOCAL_IDB_PREFIX)) {
+    return storagePath.slice(LOCAL_IDB_PREFIX.length);
+  }
+  if (storagePath.startsWith('gdrive://')) {
+    return `gdrive_${storagePath.slice('gdrive://'.length)}`;
+  }
+  return storagePath;
 }
 
 export function isIndexedDBSupported(): boolean {
@@ -99,6 +103,20 @@ export async function saveLocalStudyMedia(
     return `${LOCAL_IDB_PREFIX}${id}`;
   } finally {
     db.close();
+  }
+}
+
+export async function cacheDriveMediaBlob(
+  storagePath: string,
+  file: Blob,
+  meta: { fileName: string; mimeType: string; sizeBytes: number }
+): Promise<void> {
+  if (!isIndexedDBSupported() || !storagePath.startsWith('gdrive://')) return;
+  try {
+    const cacheId = extractLocalStudyMediaId(storagePath);
+    await saveLocalStudyMedia(cacheId, file, meta);
+  } catch {
+    // Best-effort cache; ignore browser storage quota limits
   }
 }
 

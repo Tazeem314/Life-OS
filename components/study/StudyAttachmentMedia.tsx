@@ -1,20 +1,35 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { StudyNoteAttachment } from '@/lib/types';
 import { formatFileSize } from '@/lib/study-service';
 import {
+  connectGoogleDrive,
+  getDriveAccessToken,
+  subscribeDriveAuthChange,
+} from '@/lib/firebase';
+import {
+  cacheDriveMediaBlob,
   getLocalStudyMediaBlob,
   isLocalStudyAttachmentPath,
 } from '@/lib/study-local-media';
 import {
+  DriveAuthError,
+  extractDriveFileId,
+  fetchDriveFileBlob,
+  isDriveAttachmentPath,
+} from '@/lib/study-drive-service';
+import {
+  Cloud,
   Download,
   ExternalLink,
   File as FileIcon,
   HardDrive,
   Image as ImageIcon,
   Loader2,
+  RefreshCw,
   Trash2,
+  UploadCloud,
   Video,
   X,
 } from 'lucide-react';
@@ -22,59 +37,187 @@ import {
 interface ResolvedMedia {
   url: string | null;
   isLocal: boolean;
+  isDrive: boolean;
   isLoading: boolean;
   isMissingOnDevice: boolean;
+  needsDriveConnect: boolean;
+  errorMsg: string | null;
+}
+
+function getDriveTokenSnapshot(): boolean {
+  return Boolean(getDriveAccessToken());
+}
+
+function getDriveTokenServerSnapshot(): boolean {
+  return false;
+}
+
+export function useDriveTokenState(): boolean {
+  return useSyncExternalStore(
+    subscribeDriveAuthChange,
+    getDriveTokenSnapshot,
+    getDriveTokenServerSnapshot
+  );
 }
 
 export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): ResolvedMedia {
   const storagePath = att?.storagePath || '';
   const isLocal = Boolean(att && isLocalStudyAttachmentPath(storagePath));
-  const [resolved, setResolved] = useState<{ path: string; url: string | null } | null>(null);
+  const isDrive = Boolean(att && isDriveAttachmentPath(storagePath));
+  const isDriveConnected = useDriveTokenState();
+
+  const [resolved, setResolved] = useState<{
+    path: string;
+    url: string | null;
+    needsDriveConnect: boolean;
+    errorMsg: string | null;
+  } | null>(null);
 
   useEffect(() => {
-    if (!isLocal || !storagePath) return;
+    if (!storagePath || (!isLocal && !isDrive)) return;
 
     let cancelled = false;
     let createdObjectUrl: string | null = null;
+    const abortController = new AbortController();
 
-    getLocalStudyMediaBlob(storagePath).then((blob) => {
-      if (cancelled) return;
-      if (blob) {
-        createdObjectUrl = URL.createObjectURL(blob);
-        setResolved({ path: storagePath, url: createdObjectUrl });
-      } else {
-        setResolved({ path: storagePath, url: null });
+    async function loadBlob() {
+      if (isLocal) {
+        const blob = await getLocalStudyMediaBlob(storagePath);
+        if (cancelled) return;
+        if (blob) {
+          createdObjectUrl = URL.createObjectURL(blob);
+          setResolved({
+            path: storagePath,
+            url: createdObjectUrl,
+            needsDriveConnect: false,
+            errorMsg: null,
+          });
+        } else {
+          setResolved({
+            path: storagePath,
+            url: null,
+            needsDriveConnect: false,
+            errorMsg: null,
+          });
+        }
+        return;
       }
-    });
+
+      if (isDrive) {
+        // 1. Check local IndexedDB cache first for instant / offline playback
+        const cachedBlob = await getLocalStudyMediaBlob(storagePath);
+        if (cancelled) return;
+        if (cachedBlob) {
+          createdObjectUrl = URL.createObjectURL(cachedBlob);
+          setResolved({
+            path: storagePath,
+            url: createdObjectUrl,
+            needsDriveConnect: false,
+            errorMsg: null,
+          });
+          return;
+        }
+
+        // 2. Fetch from Google Drive using active in-memory OAuth access token
+        const token = getDriveAccessToken();
+        if (!token) {
+          setResolved({
+            path: storagePath,
+            url: null,
+            needsDriveConnect: true,
+            errorMsg: null,
+          });
+          return;
+        }
+
+        try {
+          const fileId = extractDriveFileId(storagePath);
+          const remoteBlob = await fetchDriveFileBlob(token, fileId, abortController.signal);
+          if (cancelled) return;
+          if (att) {
+            await cacheDriveMediaBlob(storagePath, remoteBlob, {
+              fileName: att.fileName,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes,
+            });
+          }
+          if (cancelled) return;
+          createdObjectUrl = URL.createObjectURL(remoteBlob);
+          setResolved({
+            path: storagePath,
+            url: createdObjectUrl,
+            needsDriveConnect: false,
+            errorMsg: null,
+          });
+        } catch (err) {
+          if (cancelled || abortController.signal.aborted) return;
+          if (err instanceof DriveAuthError) {
+            setResolved({
+              path: storagePath,
+              url: null,
+              needsDriveConnect: true,
+              errorMsg: null,
+            });
+            return;
+          }
+          setResolved({
+            path: storagePath,
+            url: null,
+            needsDriveConnect: false,
+            errorMsg: err instanceof Error ? err.message : 'Could not load file from Google Drive.',
+          });
+        }
+      }
+    }
+
+    loadBlob();
 
     return () => {
       cancelled = true;
+      abortController.abort();
       if (createdObjectUrl) {
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [isLocal, storagePath]);
+  }, [att, isLocal, isDrive, storagePath, isDriveConnected]);
 
   if (!att) {
-    return { url: null, isLocal: false, isLoading: false, isMissingOnDevice: false };
+    return {
+      url: null,
+      isLocal: false,
+      isDrive: false,
+      isLoading: false,
+      isMissingOnDevice: false,
+      needsDriveConnect: false,
+      errorMsg: null,
+    };
   }
 
-  if (!isLocal) {
+  if (!isLocal && !isDrive) {
     return {
       url: att.downloadUrl || null,
       isLocal: false,
+      isDrive: false,
       isLoading: false,
       isMissingOnDevice: !att.downloadUrl,
+      needsDriveConnect: false,
+      errorMsg: null,
     };
   }
 
   const isLoading = !resolved || resolved.path !== storagePath;
   const url = isLoading ? null : resolved.url;
+  const needsDriveConnect = isLoading ? false : resolved.needsDriveConnect;
+  const errorMsg = isLoading ? null : resolved.errorMsg;
+
   return {
     url,
-    isLocal: true,
+    isLocal,
+    isDrive,
     isLoading,
-    isMissingOnDevice: !isLoading && !url,
+    isMissingOnDevice: !isLoading && !url && isLocal,
+    needsDriveConnect,
+    errorMsg,
   };
 }
 
@@ -82,12 +225,30 @@ export function StudyImageCard({
   att,
   onOpenLightbox,
   onRemove,
+  onSyncToDrive,
+  isSyncingToDrive,
 }: {
   att: StudyNoteAttachment;
   onOpenLightbox: (att: StudyNoteAttachment) => void;
   onRemove: (att: StudyNoteAttachment) => void;
+  onSyncToDrive?: (att: StudyNoteAttachment) => void;
+  isSyncingToDrive?: boolean;
 }) {
-  const { url, isLocal, isLoading, isMissingOnDevice } = useResolvedAttachmentUrl(att);
+  const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
+    useResolvedAttachmentUrl(att);
+  const [connecting, setConnecting] = useState(false);
+
+  const handleReconnectDrive = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setConnecting(true);
+    try {
+      await connectGoogleDrive();
+    } catch {
+      // Handled via auth listener / popup close
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   return (
     <div className="group relative rounded-xl overflow-hidden border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 aspect-video">
@@ -103,21 +264,72 @@ export function StudyImageCard({
           onClick={() => onOpenLightbox(att)}
           className="w-full h-full object-cover cursor-pointer hover:scale-105 transition-transform"
         />
+      ) : needsDriveConnect ? (
+        <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center gap-1.5 bg-zinc-50 dark:bg-zinc-900">
+          <Cloud className="w-4 h-4 text-sky-500" />
+          <button
+            type="button"
+            onClick={handleReconnectDrive}
+            disabled={connecting}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+          >
+            {connecting ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3 h-3" />
+            )}
+            <span>Connect Drive</span>
+          </button>
+        </div>
       ) : (
         <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center text-[10px] text-zinc-500 dark:text-zinc-400 gap-1">
           <ImageIcon className="w-4 h-4 opacity-60" />
-          <span>{isMissingOnDevice && isLocal ? 'Saved on original device' : 'Unavailable'}</span>
+          <span>
+            {errorMsg ||
+              (isMissingOnDevice && isLocal ? 'Saved on original device' : 'Unavailable')}
+          </span>
         </div>
       )}
 
-      {isLocal && (
+      {isDrive && (
         <span
-          title="Stored locally on this device"
-          className="absolute top-1.5 left-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/70 text-[9px] font-semibold text-amber-200"
+          title="Synced in your Google Drive (Life OS Study Media)"
+          className="absolute top-1.5 left-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-900/80 text-[9px] font-semibold text-emerald-100"
         >
-          <HardDrive className="w-2.5 h-2.5" />
-          <span>Device</span>
+          <Cloud className="w-2.5 h-2.5" />
+          <span>Drive</span>
         </span>
+      )}
+
+      {isLocal && (
+        <div className="absolute top-1.5 left-1.5 flex items-center gap-1">
+          <span
+            title="Stored locally on this device"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/70 text-[9px] font-semibold text-amber-200"
+          >
+            <HardDrive className="w-2.5 h-2.5" />
+            <span>Device</span>
+          </span>
+          {onSyncToDrive && !isMissingOnDevice && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSyncToDrive(att);
+              }}
+              disabled={isSyncingToDrive}
+              title="Sync this file to Google Drive"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[9px] font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {isSyncingToDrive ? (
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+              ) : (
+                <UploadCloud className="w-2.5 h-2.5" />
+              )}
+              <span>Sync</span>
+            </button>
+          )}
+        </div>
       )}
 
       <button
@@ -139,11 +351,28 @@ export function StudyImageCard({
 export function StudyDocumentRow({
   att,
   onRemove,
+  onSyncToDrive,
+  isSyncingToDrive,
 }: {
   att: StudyNoteAttachment;
   onRemove: (att: StudyNoteAttachment) => void;
+  onSyncToDrive?: (att: StudyNoteAttachment) => void;
+  isSyncingToDrive?: boolean;
 }) {
-  const { url, isLocal, isLoading, isMissingOnDevice } = useResolvedAttachmentUrl(att);
+  const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
+    useResolvedAttachmentUrl(att);
+  const [connecting, setConnecting] = useState(false);
+
+  const handleReconnectDrive = async () => {
+    setConnecting(true);
+    try {
+      await connectGoogleDrive();
+    } catch {
+      // Handled via auth listener / popup close
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   return (
     <div className="p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800 flex items-center justify-between gap-2 text-xs">
@@ -155,6 +384,15 @@ export function StudyDocumentRow({
         <span className="text-[11px] font-mono text-zinc-400 shrink-0">
           {formatFileSize(att.sizeBytes)}
         </span>
+        {isDrive && (
+          <span
+            title="Synced in Google Drive"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-medium shrink-0"
+          >
+            <Cloud className="w-2.5 h-2.5" />
+            <span>Google Drive</span>
+          </span>
+        )}
         {isLocal && (
           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-medium shrink-0">
             <HardDrive className="w-2.5 h-2.5" />
@@ -163,6 +401,22 @@ export function StudyDocumentRow({
         )}
       </div>
       <div className="flex items-center gap-2 shrink-0">
+        {isLocal && onSyncToDrive && !isMissingOnDevice && (
+          <button
+            type="button"
+            onClick={() => onSyncToDrive(att)}
+            disabled={isSyncingToDrive}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold transition cursor-pointer disabled:opacity-60"
+          >
+            {isSyncingToDrive ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <UploadCloud className="w-3 h-3" />
+            )}
+            <span>Sync to Drive</span>
+          </button>
+        )}
+
         {isLoading ? (
           <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
         ) : url ? (
@@ -170,15 +424,33 @@ export function StudyDocumentRow({
             href={url}
             target="_blank"
             rel="noopener noreferrer"
-            download={isLocal ? att.fileName : undefined}
+            download={isLocal || isDrive ? att.fileName : undefined}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-sky-600 dark:text-sky-400 font-semibold hover:bg-sky-50 dark:hover:bg-sky-950/40"
           >
-            {isLocal ? <Download className="w-3 h-3" /> : <ExternalLink className="w-3 h-3" />}
-            <span>{isLocal ? 'Save / Open' : 'Open'}</span>
+            {isLocal || isDrive ? (
+              <Download className="w-3 h-3" />
+            ) : (
+              <ExternalLink className="w-3 h-3" />
+            )}
+            <span>{isLocal || isDrive ? 'Save / Open' : 'Open'}</span>
           </a>
+        ) : needsDriveConnect ? (
+          <button
+            type="button"
+            onClick={handleReconnectDrive}
+            disabled={connecting}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+          >
+            {connecting ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3 h-3" />
+            )}
+            <span>Connect Drive</span>
+          </button>
         ) : (
           <span className="text-[10px] text-zinc-400">
-            {isMissingOnDevice && isLocal ? 'Original device only' : 'Unavailable'}
+            {errorMsg || (isMissingOnDevice && isLocal ? 'Original device only' : 'Unavailable')}
           </span>
         )}
         <button
@@ -197,12 +469,29 @@ export function StudyDocumentRow({
 export function StudyVideoCard({
   att,
   onRemove,
+  onSyncToDrive,
+  isSyncingToDrive,
 }: {
   att: StudyNoteAttachment;
   onRemove: (att: StudyNoteAttachment) => void;
+  onSyncToDrive?: (att: StudyNoteAttachment) => void;
+  isSyncingToDrive?: boolean;
 }) {
-  const { url, isLocal, isLoading, isMissingOnDevice } = useResolvedAttachmentUrl(att);
+  const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
+    useResolvedAttachmentUrl(att);
   const [playbackError, setPlaybackError] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+
+  const handleReconnectDrive = async () => {
+    setConnecting(true);
+    try {
+      await connectGoogleDrive();
+    } catch {
+      // Handled via auth listener / popup close
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   return (
     <div className="p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-800/40 border border-zinc-200/80 dark:border-zinc-800 space-y-2">
@@ -214,6 +503,15 @@ export function StudyVideoCard({
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {isDrive && (
+            <span
+              title="Synced in your Google Drive (Life OS Study Media)"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-medium"
+            >
+              <Cloud className="w-2.5 h-2.5" />
+              <span>Google Drive</span>
+            </span>
+          )}
           {isLocal && (
             <span
               title="Stored locally in this browser on this device"
@@ -222,6 +520,21 @@ export function StudyVideoCard({
               <HardDrive className="w-2.5 h-2.5" />
               <span>This device</span>
             </span>
+          )}
+          {isLocal && onSyncToDrive && !isMissingOnDevice && (
+            <button
+              type="button"
+              onClick={() => onSyncToDrive(att)}
+              disabled={isSyncingToDrive}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {isSyncingToDrive ? (
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+              ) : (
+                <UploadCloud className="w-2.5 h-2.5" />
+              )}
+              <span>Sync to Drive</span>
+            </button>
           )}
           <button
             type="button"
@@ -237,7 +550,7 @@ export function StudyVideoCard({
       {isLoading ? (
         <div className="w-full h-36 rounded-xl bg-zinc-900/90 flex items-center justify-center gap-2 text-xs text-zinc-300">
           <Loader2 className="w-4 h-4 animate-spin" />
-          <span>Loading video...</span>
+          <span>{isDrive ? 'Loading video from Google Drive...' : 'Loading video...'}</span>
         </div>
       ) : url && !playbackError ? (
         <video
@@ -262,11 +575,47 @@ export function StudyVideoCard({
             <span>Download to Play</span>
           </a>
         </div>
+      ) : needsDriveConnect ? (
+        <div className="p-3.5 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2 text-[11px] text-sky-900 dark:text-sky-200">
+            <Cloud className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+            <span>
+              This video is synced in your Google Drive. Connect Google Drive to stream and cache it on this device.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleReconnectDrive}
+              disabled={connecting}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {connecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Connect Google Drive</span>
+            </button>
+            {att.downloadUrl && (
+              <a
+                href={att.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Drive</span>
+              </a>
+            )}
+          </div>
+        </div>
       ) : (
         <div className="p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-dashed border-zinc-300 dark:border-zinc-700 text-[11px] text-zinc-500 dark:text-zinc-400">
-          {isMissingOnDevice && isLocal
-            ? 'This video is saved locally on the device where it was uploaded and is not available on this device.'
-            : 'Video file is unavailable.'}
+          {errorMsg ||
+            (isMissingOnDevice && isLocal
+              ? 'This video is saved locally on the device where it was uploaded and is not available on this device.'
+              : 'Video file is unavailable.')}
         </div>
       )}
     </div>
@@ -280,8 +629,21 @@ export function StudyImageLightbox({
   att: StudyNoteAttachment | null;
   onClose: () => void;
 }) {
-  const { url } = useResolvedAttachmentUrl(att);
+  const { url, needsDriveConnect, errorMsg } = useResolvedAttachmentUrl(att);
+  const [connecting, setConnecting] = useState(false);
+
   if (!att) return null;
+
+  const handleReconnectDrive = async () => {
+    setConnecting(true);
+    try {
+      await connectGoogleDrive();
+    } catch {
+      // Handled via auth listener / popup close
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   return (
     <div
@@ -307,9 +669,27 @@ export function StudyImageLightbox({
             alt={att.fileName}
             className="max-h-[80vh] w-auto rounded-2xl object-contain shadow-2xl"
           />
+        ) : needsDriveConnect ? (
+          <div className="px-6 py-8 rounded-2xl bg-zinc-900 text-zinc-200 text-xs flex flex-col items-center gap-3">
+            <Cloud className="w-6 h-6 text-sky-400" />
+            <span>Connect Google Drive to view this image.</span>
+            <button
+              type="button"
+              onClick={handleReconnectDrive}
+              disabled={connecting}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {connecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Connect Google Drive</span>
+            </button>
+          </div>
         ) : (
           <div className="px-6 py-10 rounded-2xl bg-zinc-900 text-zinc-300 text-xs">
-            Loading image preview...
+            {errorMsg || 'Loading image preview...'}
           </div>
         )}
         <p className="text-xs text-zinc-200">

@@ -12,13 +12,17 @@ import { parseVideoLinkUrl } from '@/lib/study-service';
 import {
   uploadStudyAttachmentDetailed,
   deleteStudyAttachmentFile,
+  syncLocalAttachmentToDrive,
   UploadCancelledError,
 } from '@/lib/study-storage-service';
+import { connectGoogleDrive, getDriveAccessToken } from '@/lib/firebase';
+import { isDriveAttachmentPath } from '@/lib/study-drive-service';
 import {
   StudyDocumentRow,
   StudyImageCard,
   StudyImageLightbox,
   StudyVideoCard,
+  useDriveTokenState,
 } from './StudyAttachmentMedia';
 import { MarkdownPreview } from './MarkdownPreview';
 import { ConfirmDialog } from '@/components/modals/ConfirmDialog';
@@ -54,6 +58,9 @@ import {
   Loader2,
   FolderOpen,
   HardDrive,
+  Cloud,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 
 type EditorMode = 'split' | 'write' | 'preview';
@@ -150,12 +157,17 @@ function createEmptyDraft(): NoteDraftState {
 export function StudyNotesView() {
   const {
     user,
+    loginWithGoogle,
     studyNotes,
     createStudyNote,
     updateStudyNote,
     deleteStudyNote,
     showToast,
   } = useLifeOS();
+
+  const isDriveConnected = useDriveTokenState();
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [syncingAttachmentId, setSyncingAttachmentId] = useState<string | null>(null);
 
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(() =>
     studyNotes.length > 0 ? studyNotes[0].id : null
@@ -183,7 +195,7 @@ export function StudyNotesView() {
     kind: 'image' | 'document' | 'video';
     fileName: string;
     pct: number;
-    stage: 'cloud' | 'local';
+    stage: 'drive' | 'cloud' | 'local';
     currentIndex: number;
     totalFiles: number;
   } | null>(null);
@@ -196,6 +208,9 @@ export function StudyNotesView() {
 
   // Dialog guards
   const [noteToDeleteId, setNoteToDeleteId] = useState<string | null>(null);
+  const [isDeletingNote, setIsDeletingNote] = useState(false);
+  const [attachmentToDelete, setAttachmentToDelete] = useState<StudyNoteAttachment | null>(null);
+  const [isDeletingAttachment, setIsDeletingAttachment] = useState(false);
   const [pendingNavigationAction, setPendingNavigationAction] = useState<(() => void) | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -465,6 +480,39 @@ export function StudyNotesView() {
     });
   };
 
+  const handleConnectDrive = async (): Promise<boolean> => {
+    setConnectingDrive(true);
+    setUploadError('');
+    try {
+      await connectGoogleDrive();
+      setLocalStorageNotice('');
+      showToast({
+        type: 'success',
+        title: 'Google Drive Connected',
+        message: 'Uploaded photos, documents, and videos will now sync automatically across your devices.',
+      });
+      return true;
+    } catch (err: unknown) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === 'auth/popup-closed-by-user') {
+        showToast({
+          type: 'info',
+          title: 'Google Drive Cancelled',
+          message: 'Google Drive sign-in popup was closed before completing.',
+        });
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message.replace('Firebase: ', '')
+            : 'Could not connect Google Drive. Please try again.';
+        setUploadError(msg);
+      }
+      return false;
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
   const handleUploadFiles = async (
     pickedFiles: File[],
     kind: 'image' | 'document' | 'video'
@@ -481,8 +529,15 @@ export function StudyNotesView() {
     const uploadedList: StudyNoteAttachment[] = [];
     const errors: string[] = [];
     let localFallbackCount = 0;
+    let driveUploadedCount = 0;
     let lastFallbackReason = '';
     let wasCancelled = false;
+
+    const initialStage: 'drive' | 'cloud' | 'local' = !user?.uid
+      ? 'local'
+      : getDriveAccessToken()
+        ? 'drive'
+        : 'cloud';
 
     for (let i = 0; i < pickedFiles.length; i++) {
       if (controller.signal.aborted) {
@@ -495,7 +550,7 @@ export function StudyNotesView() {
           kind,
           fileName: file.name || `${kind}_${i + 1}`,
           pct: 0,
-          stage: user?.uid ? 'cloud' : 'local',
+          stage: initialStage,
           currentIndex: i + 1,
           totalFiles: pickedFiles.length,
         });
@@ -519,7 +574,9 @@ export function StudyNotesView() {
           }
         );
         uploadedList.push(attachment);
-        if (attachment.storageLocation === 'local') {
+        if (attachment.storageLocation === 'drive') {
+          driveUploadedCount += 1;
+        } else if (attachment.storageLocation === 'local') {
           localFallbackCount += 1;
           if (fallbackReason) lastFallbackReason = fallbackReason;
         }
@@ -589,12 +646,19 @@ export function StudyNotesView() {
       if (localFallbackCount > 0) {
         setLocalStorageNotice(
           lastFallbackReason ||
-            'Cloud media sync is not enabled yet, so this file was saved directly on this device.'
+            'Google Drive is not connected for this session yet, so this file was saved on this device.'
         );
         showToast({
           type: 'success',
           title: 'Saved on This Device',
           message: `${uploadedList.length} ${kind}${uploadedList.length > 1 ? 's' : ''} attached and ready to play on this device.`,
+        });
+      } else if (!wasCancelled && driveUploadedCount > 0) {
+        setLocalStorageNotice('');
+        showToast({
+          type: 'success',
+          title: 'Synced to Google Drive',
+          message: `${driveUploadedCount} ${kind}${driveUploadedCount > 1 ? 's' : ''} saved in your Google Drive (Life OS Study Media).`,
         });
       } else if (!wasCancelled) {
         showToast({
@@ -606,7 +670,92 @@ export function StudyNotesView() {
     }
   };
 
-  const handleRemoveAttachment = async (att: StudyNoteAttachment) => {
+  const handleSyncAttachmentToDrive = async (att: StudyNoteAttachment) => {
+    setUploadError('');
+    if (!getDriveAccessToken()) {
+      const ok = await handleConnectDrive();
+      if (!ok) return;
+    }
+
+    const targetNoteId = draftRef.current.id;
+    const targetIsNew = draftRef.current.isNew;
+    setSyncingAttachmentId(att.id);
+    try {
+      setUploadProgress({
+        kind: att.kind,
+        fileName: att.fileName,
+        pct: 0,
+        stage: 'drive',
+        currentIndex: 1,
+        totalFiles: 1,
+      });
+
+      const migrated = await syncLocalAttachmentToDrive(att, targetNoteId, {
+        onProgress: (pct) => {
+          setUploadProgress({
+            kind: att.kind,
+            fileName: att.fileName,
+            pct,
+            stage: 'drive',
+            currentIndex: 1,
+            totalFiles: 1,
+          });
+        },
+      });
+
+      if (!targetIsNew) {
+        const savedNote = studyNotesRef.current.find((n) => n.id === targetNoteId);
+        const baseAttachments =
+          savedNote?.attachments ??
+          (draftRef.current.id === targetNoteId ? draftRef.current.attachments : []);
+        const nextAttachments = baseAttachments.map((a) => (a.id === att.id ? migrated : a));
+        updateStudyNote(targetNoteId, { attachments: nextAttachments });
+        setDraft((prev) => {
+          if (prev.id !== targetNoteId) return prev;
+          return {
+            ...prev,
+            attachments: nextAttachments,
+            savedSignature: makeSignature({
+              title: prev.title,
+              subject: prev.subject,
+              contentMarkdown: prev.contentMarkdown,
+              tags: prev.tags,
+              isPinned: prev.isPinned,
+              isFavorite: prev.isFavorite,
+              attachments: nextAttachments,
+              videoLinks: prev.videoLinks,
+            }),
+          };
+        });
+      } else {
+        setDraft((prev) => {
+          if (prev.id !== targetNoteId) return prev;
+          return {
+            ...prev,
+            attachments: prev.attachments.map((a) => (a.id === att.id ? migrated : a)),
+          };
+        });
+      }
+
+      showToast({
+        type: 'success',
+        title: 'Synced to Google Drive',
+        message: `"${att.fileName}" is now saved in your Google Drive and synced across devices.`,
+      });
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error ? err.message : `Could not sync "${att.fileName}" to Google Drive.`
+      );
+    } finally {
+      setSyncingAttachmentId(null);
+      setUploadProgress(null);
+    }
+  };
+
+  const executeRemoveAttachment = async (
+    att: StudyNoteAttachment,
+    deleteRemoteFile = true
+  ) => {
     const current = draftRef.current;
     const nextAttachments = current.attachments.filter((a) => a.id !== att.id);
     setDraft((prev) => {
@@ -622,7 +771,13 @@ export function StudyNotesView() {
         videoLinks: current.videoLinks,
       });
     }
-    await deleteStudyAttachmentFile(att.storagePath);
+    if (deleteRemoteFile) {
+      await deleteStudyAttachmentFile(att.storagePath);
+    }
+  };
+
+  const handleRequestRemoveAttachment = (att: StudyNoteAttachment) => {
+    setAttachmentToDelete(att);
   };
 
   const handleAddVideoLink = () => {
@@ -1069,7 +1224,7 @@ export function StudyNotesView() {
                   Attachments &amp; Video References
                 </h3>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Images (10 MB max), Documents (20 MB max), Videos (50 MB cloud / 150 MB on device), or YouTube / Web Video URLs
+                  Images (10 MB max), Documents (20 MB max), Videos (up to 150 MB via Google Drive / on device), or YouTube / Web Video URLs
                 </p>
               </div>
 
@@ -1142,9 +1297,50 @@ export function StudyNotesView() {
               </div>
             </div>
 
-            {!user && (
-              <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-800 dark:text-amber-300">
-                Guest mode: uploaded images, documents, and videos are stored locally on this device. Sign in with Google to sync notes across devices.
+            {!user ? (
+              <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-800 dark:text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>
+                  Guest mode: uploaded images, documents, and videos are stored locally on this device. Sign in with Google to sync notes &amp; Google Drive media across devices.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => loginWithGoogle()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-amber-300 dark:border-amber-700 text-zinc-900 dark:text-zinc-100 font-semibold hover:bg-amber-100/50 transition shrink-0 cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Sign in with Google</span>
+                </button>
+              </div>
+            ) : isDriveConnected ? (
+              <div className="p-2.5 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/60 text-[11px] text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    <strong>Google Drive connected</strong> — photos, documents, and videos sync automatically to your <strong>Life OS Study Media</strong> folder.
+                  </span>
+                </span>
+              </div>
+            ) : (
+              <div className="p-2.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/70 text-[11px] text-sky-900 dark:text-sky-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="flex items-start gap-1.5 leading-relaxed">
+                  <Cloud className="w-3.5 h-3.5 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <span>
+                    Connect <strong>Google Drive</strong> for this session to automatically sync uploaded photos, documents, and videos across all your devices (15 GB free).
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleConnectDrive}
+                  disabled={connectingDrive}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  {connectingDrive ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Connect Google Drive</span>
+                </button>
               </div>
             )}
 
@@ -1153,7 +1349,7 @@ export function StudyNotesView() {
                 <span className="flex items-start gap-1.5 leading-relaxed">
                   <HardDrive className="w-3.5 h-3.5 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
                   <span>
-                    {localStorageNotice} Files marked <strong>This device</strong> stay saved here across reloads and play offline.
+                    {localStorageNotice} Files marked <strong>This device</strong> stay saved here and can be synced anytime with the <strong>Sync to Drive</strong> button.
                   </span>
                 </span>
                 <button
@@ -1173,7 +1369,11 @@ export function StudyNotesView() {
                   <span className="flex items-center gap-1.5 min-w-0">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                     <span className="truncate">
-                      {uploadProgress.stage === 'local' ? 'Saving' : 'Uploading'}{' '}
+                      {uploadProgress.stage === 'drive'
+                        ? 'Uploading to Google Drive'
+                        : uploadProgress.stage === 'local'
+                          ? 'Saving'
+                          : 'Uploading'}{' '}
                       {uploadProgress.kind}
                       {uploadProgress.totalFiles > 1
                         ? ` (${uploadProgress.currentIndex}/${uploadProgress.totalFiles})`
@@ -1263,7 +1463,9 @@ export function StudyNotesView() {
                       key={att.id}
                       att={att}
                       onOpenLightbox={setLightboxImage}
-                      onRemove={handleRemoveAttachment}
+                      onRemove={handleRequestRemoveAttachment}
+                      onSyncToDrive={user ? handleSyncAttachmentToDrive : undefined}
+                      isSyncingToDrive={syncingAttachmentId === att.id}
                     />
                   ))}
                 </div>
@@ -1281,7 +1483,9 @@ export function StudyNotesView() {
                     <StudyDocumentRow
                       key={att.id}
                       att={att}
-                      onRemove={handleRemoveAttachment}
+                      onRemove={handleRequestRemoveAttachment}
+                      onSyncToDrive={user ? handleSyncAttachmentToDrive : undefined}
+                      isSyncingToDrive={syncingAttachmentId === att.id}
                     />
                   ))}
                 </div>
@@ -1348,7 +1552,9 @@ export function StudyNotesView() {
                     <StudyVideoCard
                       key={att.id}
                       att={att}
-                      onRemove={handleRemoveAttachment}
+                      onRemove={handleRequestRemoveAttachment}
+                      onSyncToDrive={user ? handleSyncAttachmentToDrive : undefined}
+                      isSyncingToDrive={syncingAttachmentId === att.id}
                     />
                   ))}
                 </div>
@@ -1376,30 +1582,170 @@ export function StudyNotesView() {
         onCancel={() => setPendingNavigationAction(null)}
       />
 
-      {/* Delete Note Guard */}
-      <ConfirmDialog
-        isOpen={Boolean(noteToDeleteId)}
-        title="Delete Study Note?"
-        message="This will permanently delete this study note and any attached files."
-        confirmText="Delete Note"
-        isDestructive
-        onConfirm={async () => {
-          const id = noteToDeleteId;
-          setNoteToDeleteId(null);
-          if (id) {
-            const remaining = studyNotes.filter((n) => n.id !== id);
-            await deleteStudyNote(id);
-            if (remaining.length > 0) {
-              setSelectedNoteId(remaining[0].id);
-              setDraft(buildDraftFromNote(remaining[0]));
-            } else {
-              setSelectedNoteId(null);
-              setDraft(createEmptyDraft());
+      {/* Delete Single Attachment Guard (Mandatory explicit confirmation for Google Drive deletions) */}
+      {(() => {
+        const target = attachmentToDelete;
+        const isDriveFile = Boolean(target && isDriveAttachmentPath(target.storagePath));
+        const needsConnectForDriveDelete = isDriveFile && !isDriveConnected;
+        return (
+          <ConfirmDialog
+            isOpen={Boolean(target)}
+            isLoading={isDeletingAttachment}
+            title={
+              isDriveFile
+                ? needsConnectForDriveDelete
+                  ? 'Remove Google Drive File?'
+                  : 'Delete File from Google Drive?'
+                : 'Delete Attachment?'
             }
+            message={
+              !target
+                ? ''
+                : isDriveFile
+                  ? needsConnectForDriveDelete
+                    ? `"${target.fileName}" is stored in your Google Drive, which isn't connected in this session yet. Connect Google Drive to permanently delete it from Drive too, or detach it from this note only.`
+                    : `This will permanently delete "${target.fileName}" from your Google Drive (Life OS Study Media) and remove it from this study note.`
+                  : `Remove "${target.fileName}" from this study note?`
+            }
+            confirmText={
+              isDriveFile
+                ? needsConnectForDriveDelete
+                  ? 'Connect Drive & Delete'
+                  : 'Delete from Drive'
+                : 'Delete File'
+            }
+            isDestructive
+            secondaryAction={
+              needsConnectForDriveDelete && target
+                ? {
+                    label: 'Detach from Note Only',
+                    variant: 'default',
+                    onClick: async () => {
+                      setIsDeletingAttachment(true);
+                      try {
+                        await executeRemoveAttachment(target, false);
+                        setAttachmentToDelete(null);
+                      } finally {
+                        setIsDeletingAttachment(false);
+                      }
+                    },
+                  }
+                : undefined
+            }
+            onConfirm={async () => {
+              if (!target) return;
+              setIsDeletingAttachment(true);
+              try {
+                if (needsConnectForDriveDelete) {
+                  const ok = await handleConnectDrive();
+                  if (!ok) return;
+                }
+                await executeRemoveAttachment(target, true);
+                setAttachmentToDelete(null);
+              } catch (err: unknown) {
+                setUploadError(
+                  err instanceof Error ? err.message : `Could not delete "${target.fileName}".`
+                );
+              } finally {
+                setIsDeletingAttachment(false);
+              }
+            }}
+            onCancel={() => {
+              if (!isDeletingAttachment) setAttachmentToDelete(null);
+            }}
+          />
+        );
+      })()}
+
+      {/* Delete Note Guard */}
+      {(() => {
+        const noteToDelete = noteToDeleteId
+          ? studyNotes.find((n) => n.id === noteToDeleteId) || null
+          : null;
+        const driveFiles = (noteToDelete?.attachments || []).filter((a) =>
+          isDriveAttachmentPath(a.storagePath)
+        );
+        const needsConnectForDriveDelete = driveFiles.length > 0 && !isDriveConnected;
+        const filePreviewList = driveFiles
+          .slice(0, 3)
+          .map((f) => f.fileName)
+          .join(', ');
+
+        const finalizeDeleteNote = async (id: string) => {
+          const remaining = studyNotes.filter((n) => n.id !== id);
+          await deleteStudyNote(id);
+          if (remaining.length > 0) {
+            setSelectedNoteId(remaining[0].id);
+            setDraft(buildDraftFromNote(remaining[0]));
+          } else {
+            setSelectedNoteId(null);
+            setDraft(createEmptyDraft());
           }
-        }}
-        onCancel={() => setNoteToDeleteId(null)}
-      />
+        };
+
+        return (
+          <ConfirmDialog
+            isOpen={Boolean(noteToDeleteId)}
+            isLoading={isDeletingNote}
+            title={
+              driveFiles.length > 0
+                ? 'Delete Study Note & Google Drive Files?'
+                : 'Delete Study Note?'
+            }
+            message={
+              driveFiles.length > 0
+                ? needsConnectForDriveDelete
+                  ? `This note includes ${driveFiles.length} file${driveFiles.length > 1 ? 's' : ''} in Google Drive (${filePreviewList}${driveFiles.length > 3 ? ', ...' : ''}). Connect Google Drive to delete those files from Drive too, or delete the note only.`
+                  : `This will permanently delete "${noteToDelete?.title || 'this note'}" and delete ${driveFiles.length} file${driveFiles.length > 1 ? 's' : ''} from your Google Drive (${filePreviewList}${driveFiles.length > 3 ? ', ...' : ''}).`
+                : 'This will permanently delete this study note and any attached files.'
+            }
+            confirmText={
+              needsConnectForDriveDelete ? 'Connect Drive & Delete All' : 'Delete Note'
+            }
+            isDestructive
+            secondaryAction={
+              needsConnectForDriveDelete && noteToDeleteId
+                ? {
+                    label: 'Delete Note Only (Keep Drive Files)',
+                    variant: 'destructive',
+                    onClick: async () => {
+                      const id = noteToDeleteId;
+                      setIsDeletingNote(true);
+                      try {
+                        await finalizeDeleteNote(id);
+                        setNoteToDeleteId(null);
+                      } finally {
+                        setIsDeletingNote(false);
+                      }
+                    },
+                  }
+                : undefined
+            }
+            onConfirm={async () => {
+              const id = noteToDeleteId;
+              if (!id) return;
+              setIsDeletingNote(true);
+              try {
+                if (needsConnectForDriveDelete) {
+                  const ok = await handleConnectDrive();
+                  if (!ok) return;
+                }
+                await finalizeDeleteNote(id);
+                setNoteToDeleteId(null);
+              } catch (err: unknown) {
+                setUploadError(
+                  err instanceof Error ? err.message : 'Could not complete note deletion.'
+                );
+              } finally {
+                setIsDeletingNote(false);
+              }
+            }}
+            onCancel={() => {
+              if (!isDeletingNote) setNoteToDeleteId(null);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

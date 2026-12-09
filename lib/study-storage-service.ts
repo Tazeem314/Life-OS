@@ -1,16 +1,34 @@
-import { storage, storageRef, uploadBytesResumable, getDownloadURL, deleteObject } from './firebase';
+import {
+  storage,
+  storageRef,
+  uploadBytesResumable,
+  getDownloadURL,
+  deleteObject,
+  getDriveAccessToken,
+} from './firebase';
 import { StudyAttachmentKind, StudyNoteAttachment } from './study-types';
 import {
   saveLocalStudyMedia,
   deleteLocalStudyMedia,
+  getLocalStudyMediaBlob,
+  cacheDriveMediaBlob,
   isLocalStudyAttachmentPath,
   isIndexedDBSupported,
 } from './study-local-media';
+import {
+  buildDriveStoragePath,
+  deleteDriveFile,
+  DriveAuthError,
+  DriveUploadCancelledError,
+  extractDriveFileId,
+  isDriveAttachmentPath,
+  uploadFileToGoogleDrive,
+} from './study-drive-service';
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB (Firebase Storage rule limit)
-export const MAX_LOCAL_VIDEO_BYTES = 150 * 1024 * 1024; // 150 MB (device-local IndexedDB limit)
+export const MAX_LOCAL_VIDEO_BYTES = 150 * 1024 * 1024; // 150 MB (Google Drive / device-local limit)
 
 const INITIAL_STALL_TIMEOUT_MS = 8000;
 const MID_UPLOAD_STALL_TIMEOUT_MS = 20000;
@@ -189,13 +207,14 @@ export class UploadCancelledError extends Error {
 }
 
 export interface UploadStudyAttachmentOptions {
-  onProgress?: (pct: number, stage: 'cloud' | 'local') => void;
+  onProgress?: (pct: number, stage: 'drive' | 'cloud' | 'local') => void;
   signal?: AbortSignal;
 }
 
 export interface UploadStudyAttachmentResult {
   attachment: StudyNoteAttachment;
   fallbackReason?: string;
+  needsDriveConnect?: boolean;
 }
 
 function getFileExtension(name: string): string {
@@ -458,8 +477,9 @@ async function saveAttachmentLocally(
   kind: StudyAttachmentKind,
   mimeType: string,
   fallbackReason: string,
-  onProgress?: (pct: number, stage: 'cloud' | 'local') => void,
-  signal?: AbortSignal
+  onProgress?: (pct: number, stage: 'drive' | 'cloud' | 'local') => void,
+  signal?: AbortSignal,
+  needsDriveConnect = false
 ): Promise<UploadStudyAttachmentResult> {
   if (signal?.aborted) {
     throw new UploadCancelledError();
@@ -497,14 +517,16 @@ async function saveAttachmentLocally(
       uploadedAt: new Date().toISOString(),
     },
     fallbackReason,
+    needsDriveConnect,
   };
 }
 
 /**
  * Uploads a Study Note attachment (image, document, or video).
- * Tries Firebase Cloud Storage first when signed in, online, and within the 50 MB cloud rule limit.
- * If Cloud Storage is not enabled/reachable (404 bucket, CORS, offline, timeout) or user is in guest mode,
- * seamlessly persists the binary in browser IndexedDB so playback works immediately across reloads.
+ * Priority order:
+ * 1. Google Drive (when signed in with an active Drive access token — 15 GB free, up to 150 MB videos).
+ * 2. Firebase Cloud Storage (if a bucket is explicitly configured/available and <= 50 MB).
+ * 3. Browser IndexedDB local fallback so files remain usable immediately across reloads on this device.
  */
 export async function uploadStudyAttachmentDetailed(
   userId: string | undefined | null,
@@ -526,7 +548,8 @@ export async function uploadStudyAttachmentDetailed(
 
   const attachmentId = `att_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
   const mimeType = resolveMimeType(file, kind);
-  const safeName = (file.name || `${kind}_${attachmentId}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const displayName = file.name || `${kind}_${attachmentId}`;
+  const safeName = displayName.replace(/[^a-zA-Z0-9._-]/g, '_');
 
   // Guest mode -> store directly on this device
   if (!userId) {
@@ -537,7 +560,8 @@ export async function uploadStudyAttachmentDetailed(
       mimeType,
       'Saved on this device (Guest mode).',
       onProgress,
-      signal
+      signal,
+      false
     );
   }
 
@@ -550,24 +574,81 @@ export async function uploadStudyAttachmentDetailed(
       mimeType,
       'Saved on this device (currently offline).',
       onProgress,
-      signal
+      signal,
+      false
     );
   }
 
-  // Video larger than Firebase Storage's 50 MB rule limit -> store directly on this device (up to 150 MB)
+  // 1. Primary cloud sync: Google Drive (when user has an active Drive session token)
+  const driveAccessToken = getDriveAccessToken();
+  if (driveAccessToken) {
+    try {
+      onProgress?.(0, 'drive');
+      const { fileId, webViewLink } = await uploadFileToGoogleDrive(driveAccessToken, file, {
+        fileName: displayName,
+        mimeType,
+        noteId,
+        onProgress: (pct) => onProgress?.(pct, 'drive'),
+        signal,
+      });
+
+      const drivePath = buildDriveStoragePath(fileId);
+      // Cache uploaded file locally in IndexedDB for instant offline/repeat playback on this device
+      await cacheDriveMediaBlob(drivePath, file, {
+        fileName: displayName,
+        mimeType,
+        sizeBytes: file.size,
+      });
+
+      return {
+        attachment: {
+          id: attachmentId,
+          kind,
+          fileName: displayName,
+          mimeType,
+          sizeBytes: file.size,
+          storagePath: drivePath,
+          downloadUrl: webViewLink,
+          storageLocation: 'drive',
+          uploadedAt: new Date().toISOString(),
+        },
+      };
+    } catch (error) {
+      if (error instanceof DriveUploadCancelledError || error instanceof UploadCancelledError) {
+        throw new UploadCancelledError();
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Google Drive upload could not be completed right now.';
+      return saveAttachmentLocally(
+        attachmentId,
+        file,
+        kind,
+        mimeType,
+        `${message} Saved on this device for now.`,
+        onProgress,
+        signal,
+        error instanceof DriveAuthError
+      );
+    }
+  }
+
+  // Video larger than Firebase Storage's 50 MB rule limit -> store locally if Drive isn't connected yet
   if (kind === 'video' && file.size > MAX_VIDEO_BYTES) {
     return saveAttachmentLocally(
       attachmentId,
       file,
       kind,
       mimeType,
-      'Saved on this device (videos over 50 MB stay local instead of uploading to cloud).',
+      'Saved on this device. Tap Connect Google Drive to sync large videos (up to 150 MB) across devices.',
       onProgress,
-      signal
+      signal,
+      true
     );
   }
 
-  // If Cloud Storage recently returned 404/unauthorized/CORS/timeout, skip waiting and save locally immediately
+  // 2. Secondary cloud fallback: Firebase Storage (if bucket exists)
   const cachedCooldown = readCachedCloudCooldown();
   if (cachedCooldown) {
     return saveAttachmentLocally(
@@ -575,13 +656,13 @@ export async function uploadStudyAttachmentDetailed(
       file,
       kind,
       mimeType,
-      cachedCooldown.reason,
+      'Google Drive is not connected for this session yet, so this file was saved on this device.',
       onProgress,
-      signal
+      signal,
+      true
     );
   }
 
-  // Fast pre-flight probe detects an unprovisioned bucket (404) in ~150ms without triggering SDK errors
   const bucketStatus = await probeCloudBucketAvailability(signal);
   if (bucketStatus === 'missing') {
     setCloudCooldown(FRIENDLY_BUCKET_UNAVAILABLE);
@@ -590,9 +671,10 @@ export async function uploadStudyAttachmentDetailed(
       file,
       kind,
       mimeType,
-      FRIENDLY_BUCKET_UNAVAILABLE,
+      'Google Drive is not connected for this session yet, so this file was saved on this device.',
       onProgress,
-      signal
+      signal,
+      true
     );
   }
 
@@ -612,7 +694,7 @@ export async function uploadStudyAttachmentDetailed(
       attachment: {
         id: attachmentId,
         kind,
-        fileName: file.name || `${kind}_${attachmentId}`,
+        fileName: displayName,
         mimeType,
         sizeBytes: file.size,
         storagePath,
@@ -631,8 +713,66 @@ export async function uploadStudyAttachmentDetailed(
       setCloudCooldown(reason);
     }
 
-    return saveAttachmentLocally(attachmentId, file, kind, mimeType, reason, onProgress, signal);
+    return saveAttachmentLocally(
+      attachmentId,
+      file,
+      kind,
+      mimeType,
+      'Google Drive is not connected for this session yet, so this file was saved on this device.',
+      onProgress,
+      signal,
+      true
+    );
   }
+}
+
+/**
+ * Migrates an existing local ("This device") Study Note attachment up to Google Drive.
+ */
+export async function syncLocalAttachmentToDrive(
+  att: StudyNoteAttachment,
+  noteId: string,
+  options?: {
+    onProgress?: (pct: number) => void;
+    signal?: AbortSignal;
+  }
+): Promise<StudyNoteAttachment> {
+  const driveAccessToken = getDriveAccessToken();
+  if (!driveAccessToken) {
+    throw new DriveAuthError('Please connect Google Drive first to sync this file.');
+  }
+
+  const blob = await getLocalStudyMediaBlob(att.storagePath);
+  if (!blob) {
+    throw new Error('This file was saved on another device and is not present locally to upload.');
+  }
+
+  const { fileId, webViewLink } = await uploadFileToGoogleDrive(driveAccessToken, blob, {
+    fileName: att.fileName,
+    mimeType: att.mimeType || 'application/octet-stream',
+    noteId,
+    onProgress: options?.onProgress,
+    signal: options?.signal,
+  });
+
+  const drivePath = buildDriveStoragePath(fileId);
+  await cacheDriveMediaBlob(drivePath, blob, {
+    fileName: att.fileName,
+    mimeType: att.mimeType,
+    sizeBytes: att.sizeBytes,
+  });
+
+  if (isLocalStudyAttachmentPath(att.storagePath)) {
+    await deleteLocalStudyMedia(att.storagePath);
+  }
+
+  return {
+    ...att,
+    storagePath: drivePath,
+    downloadUrl: webViewLink,
+    storageLocation: 'drive',
+    uploadedAt: new Date().toISOString(),
+  };
 }
 
 export async function uploadStudyAttachment(
@@ -652,6 +792,16 @@ export async function deleteStudyAttachmentFile(storagePath?: string): Promise<v
   if (!storagePath) return;
   if (isLocalStudyAttachmentPath(storagePath)) {
     await deleteLocalStudyMedia(storagePath);
+    return;
+  }
+  if (isDriveAttachmentPath(storagePath)) {
+    await deleteLocalStudyMedia(storagePath);
+    const accessToken = getDriveAccessToken();
+    if (!accessToken) {
+      return;
+    }
+    const fileId = extractDriveFileId(storagePath);
+    await deleteDriveFile(accessToken, fileId);
     return;
   }
   try {
