@@ -1,4 +1,5 @@
 import { clearDriveAccessToken } from './firebase';
+import { StudyAttachmentKind, StudyMediaItem, StudyNoteAttachment } from './study-types';
 
 export const DRIVE_PATH_PREFIX = 'gdrive://';
 const LIFEOS_DRIVE_FOLDER_NAME = 'Life OS Study Media';
@@ -194,7 +195,10 @@ export async function uploadFileToGoogleDrive(
           name: options.fileName,
           mimeType: options.mimeType,
           ...(parentId ? { parents: [parentId] } : {}),
-          description: `Uploaded from Life OS Study Note (${options.noteId})`,
+          description:
+            options.noteId === 'vault'
+              ? 'Uploaded to Life OS Saved Media'
+              : `Uploaded from Life OS Study Note (${options.noteId})`,
         }),
         signal: options.signal,
       }
@@ -373,4 +377,146 @@ export async function deleteDriveFile(accessToken: string, fileId: string): Prom
 
   const { reason, message } = await parseDriveErrorMessage(res);
   handleDriveStatusError(res.status, reason, message);
+}
+
+export interface DriveFileSummary {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  webViewLink: string;
+  createdTime?: string;
+  modifiedTime?: string;
+  kind: StudyAttachmentKind;
+}
+
+const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|webp|gif|bmp|avif|heic|heif)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|3gp|3g2|mkv|avi|ogv|ogg|mpeg|mpg|ts|mts|wmv|flv)$/i;
+
+export function classifyDriveMimeKind(mimeType: string, fileName: string): StudyAttachmentKind {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('image/') || IMAGE_EXT_REGEX.test(fileName)) {
+    return 'image';
+  }
+  if (mime.startsWith('video/') || VIDEO_EXT_REGEX.test(fileName)) {
+    return 'video';
+  }
+  return 'document';
+}
+
+export async function listLifeOSDriveFiles(
+  accessToken: string,
+  signal?: AbortSignal
+): Promise<DriveFileSummary[]> {
+  const queryFolder = `name='${LIFEOS_DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+  const folderSearchUrl = `${DRIVE_FILES_API}?q=${encodeURIComponent(queryFolder)}&fields=files(id,name)&pageSize=5&spaces=drive`;
+
+  const folderRes = await fetch(folderSearchUrl, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    signal,
+  });
+
+  if (!folderRes.ok) {
+    const { reason, message } = await parseDriveErrorMessage(folderRes);
+    handleDriveStatusError(folderRes.status, reason, message);
+  }
+
+  const folderJson = (await folderRes.json()) as {
+    files?: Array<{ id?: string; name?: string }>;
+  };
+  const folderIds = (folderJson.files || []).map((f) => f.id).filter((id): id is string => Boolean(id));
+  if (folderIds.length === 0) {
+    return [];
+  }
+
+  // Query files inside any matching Life OS Study Media folder (handles edge cases where two folders share the name)
+  const parentClause = folderIds.map((id) => `'${id}' in parents`).join(' or ');
+  const filesQuery = `(${parentClause}) and mimeType!='application/vnd.google-apps.folder' and trashed=false`;
+  const filesUrl = `${DRIVE_FILES_API}?q=${encodeURIComponent(filesQuery)}&fields=${encodeURIComponent(
+    'files(id,name,mimeType,size,webViewLink,createdTime,modifiedTime)'
+  )}&orderBy=modifiedTime desc&pageSize=100&spaces=drive`;
+
+  const filesRes = await fetch(filesUrl, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    signal,
+  });
+
+  if (!filesRes.ok) {
+    const { reason, message } = await parseDriveErrorMessage(filesRes);
+    handleDriveStatusError(filesRes.status, reason, message);
+  }
+
+  const filesJson = (await filesRes.json()) as {
+    files?: Array<{
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      size?: string | number;
+      webViewLink?: string;
+      createdTime?: string;
+      modifiedTime?: string;
+    }>;
+  };
+
+  return (filesJson.files || [])
+    .filter((f): f is typeof f & { id: string } => Boolean(f.id))
+    .map((f) => {
+      const name = f.name || 'Untitled File';
+      const mimeType = f.mimeType || 'application/octet-stream';
+      const sizeNum = typeof f.size === 'string' ? Number(f.size) : Number(f.size ?? 0);
+      return {
+        id: f.id,
+        name,
+        mimeType,
+        sizeBytes: Number.isFinite(sizeNum) ? sizeNum : 0,
+        webViewLink: f.webViewLink || buildDriveViewUrl(f.id),
+        createdTime: f.createdTime,
+        modifiedTime: f.modifiedTime,
+        kind: classifyDriveMimeKind(mimeType, name),
+      };
+    });
+}
+
+export function driveFileToStudyAttachment(file: DriveFileSummary): StudyNoteAttachment {
+  return {
+    id: `att_gdrive_${file.id}`,
+    kind: file.kind,
+    fileName: file.name,
+    mimeType: file.mimeType,
+    sizeBytes: file.sizeBytes,
+    storagePath: buildDriveStoragePath(file.id),
+    downloadUrl: file.webViewLink || buildDriveViewUrl(file.id),
+    storageLocation: 'drive',
+    uploadedAt: file.modifiedTime || file.createdTime || new Date().toISOString(),
+  };
+}
+
+export function driveFileToStudyMediaItem(
+  file: DriveFileSummary,
+  userId?: string
+): StudyMediaItem {
+  const created = file.createdTime || file.modifiedTime || new Date().toISOString();
+  const updated = file.modifiedTime || file.createdTime || created;
+  return {
+    id: `media_gdrive_${file.id}`,
+    userId,
+    sourceType: 'file',
+    kind: file.kind,
+    title: file.name,
+    fileName: file.name,
+    mimeType: file.mimeType,
+    sizeBytes: file.sizeBytes,
+    storagePath: buildDriveStoragePath(file.id),
+    downloadUrl: file.webViewLink || buildDriveViewUrl(file.id),
+    storageLocation: 'drive',
+    uploadedAt: updated,
+    createdAt: created,
+    updatedAt: updated,
+  };
 }

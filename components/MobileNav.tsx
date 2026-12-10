@@ -46,7 +46,7 @@ const STUDY_SUB_ITEMS: {
   { id: 'study_timer', label: 'Study Timer', icon: Timer },
   { id: 'stopwatch', label: 'Stopwatch', icon: Gauge },
   { id: 'study_analytics', label: 'Study Analytics', icon: BarChart3 },
-  { id: 'study_notes', label: 'Study Notes', icon: FileText },
+  { id: 'study_notes', label: 'Notes & Media', icon: FileText },
 ];
 
 export function MobileNav({ isOpen, onClose }: MobileNavProps) {
@@ -61,6 +61,7 @@ export function MobileNav({ isOpen, onClose }: MobileNavProps) {
     unreadNotificationsCount,
     activeStudyTimer,
     studyNotes,
+    studyMedia,
     user,
     loginWithGoogle,
     isOnline,
@@ -242,9 +243,13 @@ export function MobileNav({ isOpen, onClose }: MobileNavProps) {
             {/* Header with App Icon and Close button */}
             <div className="flex items-center justify-between px-4 py-3.5 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-zinc-900/60">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 flex items-center justify-center font-bold text-sm tracking-tighter shrink-0 shadow-xs">
-                  ⌘
-                </div>
+                <Image
+                  src="/pwa-192x192.png"
+                  alt="Life OS"
+                  width={32}
+                  height={32}
+                  className="w-8 h-8 rounded-lg object-cover shrink-0 shadow-xs"
+                />
                 <div>
                   <h2 className="font-bold tracking-tight text-zinc-900 dark:text-zinc-100 text-sm leading-tight">
                     Life OS
@@ -313,9 +318,10 @@ export function MobileNav({ isOpen, onClose }: MobileNavProps) {
                       {STUDY_SUB_ITEMS.map((sub) => {
                         const SubIcon = sub.icon;
                         const isSubActive = activeTab === sub.id;
+                        const totalNotesAndMedia = studyNotes.length + studyMedia.length;
                         const badge =
-                          sub.id === 'study_notes' && studyNotes.length > 0
-                            ? studyNotes.length
+                          sub.id === 'study_notes' && totalNotesAndMedia > 0
+                            ? totalNotesAndMedia
                             : undefined;
                         return (
                           <button

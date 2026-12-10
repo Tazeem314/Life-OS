@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Image from 'next/image';
 import { useLifeOS } from '@/context/LifeOSContext';
 import { formatDisplayDate, getTodayKey } from '@/lib/date-utils';
 import {
@@ -125,9 +126,14 @@ export function Navbar({
               title="Open navigation menu"
               className="flex items-center gap-2.5 p-1 -m-1 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-850 active:scale-95 transition-all text-left cursor-pointer md:cursor-default focus:outline-hidden focus-visible:ring-2 focus-visible:ring-sky-500 group"
             >
-              <div className="w-8 h-8 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 flex items-center justify-center font-bold text-sm tracking-tighter shrink-0 shadow-xs group-hover:scale-105 active:scale-95 transition-transform">
-                ⌘
-              </div>
+              <Image
+                src="/pwa-192x192.png"
+                alt="Life OS"
+                width={32}
+                height={32}
+                priority
+                className="w-8 h-8 rounded-lg object-cover shrink-0 shadow-xs group-hover:scale-105 active:scale-95 transition-transform"
+              />
               <div className="flex items-baseline gap-2">
                 <span className="font-bold tracking-tight text-zinc-900 dark:text-zinc-100 text-base">
                   Life OS

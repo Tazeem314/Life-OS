@@ -20,7 +20,7 @@ import {
 import { startAfter, deleteField, Query, QuerySnapshot, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { Habit, HabitCompletion, Todo, UserSettings, Goal, SleepLog, SavingsGoal, SavingsTransaction, SavingsSettings } from './types';
 import { NotificationRecord, ReminderDefinition, NotificationSettings, PushSubscriptionRecord, AIDailyBriefing } from './notification-types';
-import { StudySession, ActiveStudyTimerState, StopwatchRecord, StudyNote } from './study-types';
+import { StudySession, ActiveStudyTimerState, StopwatchRecord, StudyNote, StudyMediaItem } from './study-types';
 import { normalizeIsoTimestamp, normalizeTimestampMs } from './reminder-engine';
 import { recordNotificationDiagnostic } from './notification-diagnostics';
 
@@ -115,6 +115,8 @@ export interface PendingWrite {
     | 'stopwatch_record_delete'
     | 'study_note'
     | 'study_note_delete'
+    | 'study_media'
+    | 'study_media_delete'
     | 'settings'
     | 'notifications_clear_all'
     | 'notifications_delete_batch';
@@ -285,6 +287,19 @@ export async function flushPendingCloudWrites(userId: string): Promise<void> {
             break;
           case 'study_note_delete':
             if (item.id) await deleteStudyNoteFromCloud(userId, item.id, false);
+            break;
+          case 'study_media':
+            if (item.data) await syncStudyMediaToCloud(userId, item.data, false);
+            break;
+          case 'study_media_delete':
+            if (item.id) {
+              await deleteStudyMediaFromCloud(
+                userId,
+                item.id,
+                false,
+                Array.isArray(item.data?.extraTombstoneIds) ? item.data.extraTombstoneIds : undefined
+              );
+            }
             break;
           case 'settings':
             if (item.data) await syncSettingsToCloud(userId, item.data, false);
@@ -1037,6 +1052,76 @@ export async function deleteStudyNoteFromCloud(
   }
 }
 
+export async function syncStudyMediaToCloud(
+  userId: string,
+  item: StudyMediaItem,
+  shouldQueue = true,
+  extraClearedIds?: string[]
+): Promise<void> {
+  if (shouldQueue) {
+    queuePendingWrite({ type: 'study_media', data: item, timestamp: Date.now() }, userId);
+  }
+  try {
+    const mediaRef = doc(db, 'users', userId, 'studyMedia', item.id);
+    await setDoc(mediaRef, cleanForFirestore(item), { merge: true });
+    clearCloudDeletion(userId, item.id).catch(() => {});
+    if (extraClearedIds && extraClearedIds.length > 0) {
+      extraClearedIds.forEach((tid) => {
+        if (tid) clearCloudDeletion(userId, tid).catch(() => {});
+      });
+    }
+    if (shouldQueue) {
+      removePendingWrite('study_media', item.id, userId);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${userId}/studyMedia/${item.id}`);
+  }
+}
+
+export async function deleteStudyMediaFromCloud(
+  userId: string,
+  mediaId: string,
+  shouldQueue = true,
+  extraTombstoneIds?: string[]
+): Promise<void> {
+  if (shouldQueue) {
+    queuePendingWrite(
+      {
+        type: 'study_media_delete',
+        id: mediaId,
+        data: extraTombstoneIds && extraTombstoneIds.length > 0 ? { extraTombstoneIds } : undefined,
+        timestamp: Date.now(),
+      },
+      userId
+    );
+  }
+  try {
+    const nowIso = new Date().toISOString();
+    const mediaRef = doc(db, 'users', userId, 'studyMedia', mediaId);
+    const delRef = doc(db, 'users', userId, 'deletions', mediaId);
+    const batch = writeBatch(db);
+    batch.delete(mediaRef);
+    batch.set(delRef, { id: mediaId, type: 'study_media', deletedAt: nowIso }, { merge: true });
+    if (extraTombstoneIds && extraTombstoneIds.length > 0) {
+      for (const tid of extraTombstoneIds) {
+        if (tid && tid !== mediaId) {
+          batch.set(
+            doc(db, 'users', userId, 'deletions', tid),
+            { id: tid, type: 'study_media', deletedAt: nowIso },
+            { merge: true }
+          );
+        }
+      }
+    }
+    await batch.commit();
+    if (shouldQueue) {
+      removePendingWrite('study_media_delete', mediaId, userId);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${userId}/studyMedia/${mediaId}`);
+  }
+}
+
 export async function syncNotificationToCloud(userId: string, notification: NotificationRecord): Promise<void> {
   try {
     const notifRef = doc(db, 'users', userId, 'notifications', notification.id);
@@ -1543,6 +1628,7 @@ export interface CloudDataResult {
   activeStudyTimer: ActiveStudyTimerState | null;
   stopwatchRecords: StopwatchRecord[] | null;
   studyNotes: StudyNote[] | null;
+  studyMedia: StudyMediaItem[] | null;
   settings: UserSettings | null;
   deletions: Map<string, string>;
 }
@@ -1566,6 +1652,7 @@ export async function fetchAllCloudData(userId: string): Promise<CloudDataResult
       activeTimerRes,
       stopwatchRes,
       studyNotesRes,
+      studyMediaRes,
       settingsRes,
       delRes,
     ] = await Promise.allSettled([
@@ -1581,6 +1668,7 @@ export async function fetchAllCloudData(userId: string): Promise<CloudDataResult
       getDoc(doc(db, 'users', userId, 'studyRuntime', 'activeTimer')),
       getDocs(collection(db, 'users', userId, 'stopwatchRecords')),
       getDocs(collection(db, 'users', userId, 'studyNotes')),
+      getDocs(collection(db, 'users', userId, 'studyMedia')),
       getDoc(doc(db, 'users', userId, 'settings', 'user_settings')),
       getDocs(collection(db, 'users', userId, 'deletions')),
     ]);
@@ -1645,6 +1733,13 @@ export async function fetchAllCloudData(userId: string): Promise<CloudDataResult
         ? studyNotesRes.value.docs.map((d) => d.data() as StudyNote).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         : null;
 
+    const studyMedia: StudyMediaItem[] | null =
+      studyMediaRes.status === 'fulfilled'
+        ? studyMediaRes.value.docs
+            .map((d) => d.data() as StudyMediaItem)
+            .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
+        : null;
+
     let settings: UserSettings | null = null;
     if (settingsRes.status === 'fulfilled' && settingsRes.value.exists()) {
       settings = settingsRes.value.data() as UserSettings;
@@ -1673,6 +1768,7 @@ export async function fetchAllCloudData(userId: string): Promise<CloudDataResult
       activeStudyTimer,
       stopwatchRecords,
       studyNotes,
+      studyMedia,
       settings,
       deletions,
     };
@@ -1729,6 +1825,7 @@ export function subscribeToUserCloudData(
     onActiveStudyTimer?: (timer: ActiveStudyTimerState | null, meta?: CloudSnapshotMeta) => void;
     onStopwatchRecords?: (records: StopwatchRecord[], meta?: CloudSnapshotMeta) => void;
     onStudyNotes?: (notes: StudyNote[], meta?: CloudSnapshotMeta) => void;
+    onStudyMedia?: (items: StudyMediaItem[], meta?: CloudSnapshotMeta) => void;
     onNotifications?: (notifications: NotificationRecord[], meta?: CloudSnapshotMeta) => void;
     onDismissedNotifications?: (state: CloudDismissedNotificationsState, meta?: CloudSnapshotMeta) => void;
     onReminders?: (reminders: ReminderDefinition[], meta?: CloudSnapshotMeta) => void;
@@ -2220,6 +2317,30 @@ export function subscribeToUserCloudData(
       ),
     OperationType.LIST,
     `users/${userId}/studyNotes`
+  );
+
+  attachListener(
+    'studyMedia',
+    (onError) =>
+      onSnapshot(
+        collection(db, 'users', userId, 'studyMedia'),
+        (snap) => {
+          if (isUnsubscribed) return;
+          retryAttempts.delete('studyMedia');
+          const list: StudyMediaItem[] = [];
+          snap.forEach((d) => list.push(d.data() as StudyMediaItem));
+          list.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+          if (handlers.onStudyMedia) {
+            handlers.onStudyMedia(list, {
+              fromCache: snap.metadata.fromCache,
+              hasPendingWrites: snap.metadata.hasPendingWrites,
+            });
+          }
+        },
+        onError
+      ),
+    OperationType.LIST,
+    `users/${userId}/studyMedia`
   );
 
   attachListener(

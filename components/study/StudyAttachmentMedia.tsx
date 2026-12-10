@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import { useLifeOS } from '@/context/LifeOSContext';
 import { StudyNoteAttachment } from '@/lib/types';
 import { formatFileSize } from '@/lib/study-service';
 import {
   connectGoogleDrive,
   getDriveAccessToken,
+  isPopupBlockedError,
   subscribeDriveAuthChange,
 } from '@/lib/firebase';
 import {
@@ -71,6 +73,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
     url: string | null;
     needsDriveConnect: boolean;
     errorMsg: string | null;
+    loading: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -91,6 +94,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: createdObjectUrl,
             needsDriveConnect: false,
             errorMsg: null,
+            loading: false,
           });
         } else {
           setResolved({
@@ -98,6 +102,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: null,
             needsDriveConnect: false,
             errorMsg: null,
+            loading: false,
           });
         }
         return;
@@ -114,6 +119,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: createdObjectUrl,
             needsDriveConnect: false,
             errorMsg: null,
+            loading: false,
           });
           return;
         }
@@ -126,9 +132,18 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: null,
             needsDriveConnect: true,
             errorMsg: null,
+            loading: false,
           });
           return;
         }
+
+        setResolved({
+          path: storagePath,
+          url: null,
+          needsDriveConnect: false,
+          errorMsg: null,
+          loading: true,
+        });
 
         try {
           const fileId = extractDriveFileId(storagePath);
@@ -148,6 +163,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: createdObjectUrl,
             needsDriveConnect: false,
             errorMsg: null,
+            loading: false,
           });
         } catch (err) {
           if (cancelled || abortController.signal.aborted) return;
@@ -157,6 +173,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
               url: null,
               needsDriveConnect: true,
               errorMsg: null,
+              loading: false,
             });
             return;
           }
@@ -165,6 +182,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
             url: null,
             needsDriveConnect: false,
             errorMsg: err instanceof Error ? err.message : 'Could not load file from Google Drive.',
+            loading: false,
           });
         }
       }
@@ -205,7 +223,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
     };
   }
 
-  const isLoading = !resolved || resolved.path !== storagePath;
+  const isLoading = !resolved || resolved.path !== storagePath || resolved.loading;
   const url = isLoading ? null : resolved.url;
   const needsDriveConnect = isLoading ? false : resolved.needsDriveConnect;
   const errorMsg = isLoading ? null : resolved.errorMsg;
@@ -234,17 +252,21 @@ export function StudyImageCard({
   onSyncToDrive?: (att: StudyNoteAttachment) => void;
   isSyncingToDrive?: boolean;
 }) {
+  const { reportPopupBlocked } = useLifeOS();
   const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
     useResolvedAttachmentUrl(att);
   const [connecting, setConnecting] = useState(false);
 
   const handleReconnectDrive = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    const drivePromise = connectGoogleDrive();
     setConnecting(true);
     try {
-      await connectGoogleDrive();
-    } catch {
-      // Handled via auth listener / popup close
+      await drivePromise;
+    } catch (err) {
+      if (isPopupBlockedError(err)) {
+        reportPopupBlocked('drive');
+      }
     } finally {
       setConnecting(false);
     }
@@ -267,19 +289,34 @@ export function StudyImageCard({
       ) : needsDriveConnect ? (
         <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center gap-1.5 bg-zinc-50 dark:bg-zinc-900">
           <Cloud className="w-4 h-4 text-sky-500" />
-          <button
-            type="button"
-            onClick={handleReconnectDrive}
-            disabled={connecting}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-60"
-          >
-            {connecting ? (
-              <Loader2 className="w-3 h-3 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3 h-3" />
+          <div className="flex items-center gap-1 flex-wrap justify-center">
+            <button
+              type="button"
+              onClick={handleReconnectDrive}
+              disabled={connecting}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {connecting ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3 h-3" />
+              )}
+              <span>Connect Drive</span>
+            </button>
+            {att.downloadUrl && (
+              <a
+                href={att.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                title="Open in Google Drive"
+                className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 text-[10px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-700"
+              >
+                <ExternalLink className="w-2.5 h-2.5" />
+                <span>Drive</span>
+              </a>
             )}
-            <span>Connect Drive</span>
-          </button>
+          </div>
         </div>
       ) : (
         <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center text-[10px] text-zinc-500 dark:text-zinc-400 gap-1">
@@ -359,16 +396,20 @@ export function StudyDocumentRow({
   onSyncToDrive?: (att: StudyNoteAttachment) => void;
   isSyncingToDrive?: boolean;
 }) {
+  const { reportPopupBlocked } = useLifeOS();
   const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
     useResolvedAttachmentUrl(att);
   const [connecting, setConnecting] = useState(false);
 
   const handleReconnectDrive = async () => {
+    const drivePromise = connectGoogleDrive();
     setConnecting(true);
     try {
-      await connectGoogleDrive();
-    } catch {
-      // Handled via auth listener / popup close
+      await drivePromise;
+    } catch (err) {
+      if (isPopupBlockedError(err)) {
+        reportPopupBlocked('drive');
+      }
     } finally {
       setConnecting(false);
     }
@@ -420,34 +461,61 @@ export function StudyDocumentRow({
         {isLoading ? (
           <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
         ) : url ? (
-          <a
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            download={isLocal || isDrive ? att.fileName : undefined}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-sky-600 dark:text-sky-400 font-semibold hover:bg-sky-50 dark:hover:bg-sky-950/40"
-          >
-            {isLocal || isDrive ? (
-              <Download className="w-3 h-3" />
-            ) : (
-              <ExternalLink className="w-3 h-3" />
+          <div className="flex items-center gap-1.5">
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              download={isLocal || isDrive ? att.fileName : undefined}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-sky-600 dark:text-sky-400 font-semibold hover:bg-sky-50 dark:hover:bg-sky-950/40"
+            >
+              {isLocal || isDrive ? (
+                <Download className="w-3 h-3" />
+              ) : (
+                <ExternalLink className="w-3 h-3" />
+              )}
+              <span>{isLocal || isDrive ? 'Save / Open' : 'Open'}</span>
+            </a>
+            {isDrive && att.downloadUrl && (
+              <a
+                href={att.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open in Google Drive"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span className="hidden sm:inline">Drive</span>
+              </a>
             )}
-            <span>{isLocal || isDrive ? 'Save / Open' : 'Open'}</span>
-          </a>
+          </div>
         ) : needsDriveConnect ? (
-          <button
-            type="button"
-            onClick={handleReconnectDrive}
-            disabled={connecting}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
-          >
-            {connecting ? (
-              <Loader2 className="w-3 h-3 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3 h-3" />
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleReconnectDrive}
+              disabled={connecting}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {connecting ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3 h-3" />
+              )}
+              <span>Connect Drive</span>
+            </button>
+            {att.downloadUrl && (
+              <a
+                href={att.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 text-[11px] font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Drive</span>
+              </a>
             )}
-            <span>Connect Drive</span>
-          </button>
+          </div>
         ) : (
           <span className="text-[10px] text-zinc-400">
             {errorMsg || (isMissingOnDevice && isLocal ? 'Original device only' : 'Unavailable')}
@@ -477,17 +545,21 @@ export function StudyVideoCard({
   onSyncToDrive?: (att: StudyNoteAttachment) => void;
   isSyncingToDrive?: boolean;
 }) {
+  const { reportPopupBlocked } = useLifeOS();
   const { url, isLocal, isDrive, isLoading, isMissingOnDevice, needsDriveConnect, errorMsg } =
     useResolvedAttachmentUrl(att);
   const [playbackError, setPlaybackError] = useState(false);
   const [connecting, setConnecting] = useState(false);
 
   const handleReconnectDrive = async () => {
+    const drivePromise = connectGoogleDrive();
     setConnecting(true);
     try {
-      await connectGoogleDrive();
-    } catch {
-      // Handled via auth listener / popup close
+      await drivePromise;
+    } catch (err) {
+      if (isPopupBlockedError(err)) {
+        reportPopupBlocked('drive');
+      }
     } finally {
       setConnecting(false);
     }
@@ -629,17 +701,21 @@ export function StudyImageLightbox({
   att: StudyNoteAttachment | null;
   onClose: () => void;
 }) {
+  const { reportPopupBlocked } = useLifeOS();
   const { url, needsDriveConnect, errorMsg } = useResolvedAttachmentUrl(att);
   const [connecting, setConnecting] = useState(false);
 
   if (!att) return null;
 
   const handleReconnectDrive = async () => {
+    const drivePromise = connectGoogleDrive();
     setConnecting(true);
     try {
-      await connectGoogleDrive();
-    } catch {
-      // Handled via auth listener / popup close
+      await drivePromise;
+    } catch (err) {
+      if (isPopupBlockedError(err)) {
+        reportPopupBlocked('drive');
+      }
     } finally {
       setConnecting(false);
     }

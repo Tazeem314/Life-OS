@@ -30,6 +30,7 @@ import { GoalDetailView } from '@/components/goals/GoalDetailView';
 import { GoalCreateWizard } from '@/components/goals/GoalCreateWizard';
 import { GoalAIModal } from '@/components/goals/GoalAIModal';
 import { GoalWeeklyReviewModal } from '@/components/goals/GoalWeeklyReviewModal';
+import { PopupBlockedModal } from '@/components/modals/PopupBlockedModal';
 import { Habit, Todo, Goal, GoalWeeklyReview } from '@/lib/types';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -561,6 +562,8 @@ function LifeOSAppContent() {
         onConfirm={confirmDialog.onConfirm}
         onCancel={() => setConfirmDialog((prev) => ({ ...prev, isOpen: false }))}
       />
+
+      <PopupBlockedModal />
     </div>
   );
 }

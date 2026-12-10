@@ -169,13 +169,26 @@ export const googleProvider = new GoogleAuthProvider();
 WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({
   prompt: 'select_account',
+  include_granted_scopes: 'true',
 });
 
 // Strict in-memory cache for Google Drive OAuth access token (never written to localStorage/sessionStorage).
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveTokenUid: string | null = null;
 let isSigningInWithGoogle = false;
+let inFlightGoogleSignInPromise: Promise<User> | null = null;
+let inFlightDriveConnectPromise: Promise<{ user: User; accessToken: string }> | null = null;
 const driveAuthListeners = new Set<() => void>();
+
+export function isPopupBlockedError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === 'auth/popup-blocked';
+}
+
+export function isPopupCancelledError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
+}
 
 function notifyDriveAuthListeners(): void {
   driveAuthListeners.forEach((listener) => {
@@ -225,73 +238,95 @@ if (typeof window !== 'undefined') {
 }
 
 /**
- * Sign in with Google (Gmail + Google Drive file scope)
+ * Sign in with Google (Gmail) and automatically connect Google Drive file access in memory.
  */
-export async function signInWithGoogle(): Promise<User> {
-  isSigningInWithGoogle = true;
-  try {
-    const result = await signInWithPopup(auth, googleProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (credential?.accessToken) {
-      cachedDriveAccessToken = credential.accessToken;
-      cachedDriveTokenUid = result.user.uid;
-    } else {
-      cachedDriveAccessToken = null;
-      cachedDriveTokenUid = null;
-    }
-    notifyDriveAuthListeners();
-    return result.user;
-  } catch (error: unknown) {
-    const code = (error as { code?: string } | null)?.code;
-    if (code === 'auth/popup-closed-by-user') {
-      console.info('Google sign-in popup was closed by user.');
-    } else {
-      console.error('Google sign in error:', error);
-    }
-    throw error;
-  } finally {
-    isSigningInWithGoogle = false;
+export function signInWithGoogle(): Promise<User> {
+  if (inFlightGoogleSignInPromise) {
+    return inFlightGoogleSignInPromise;
   }
+
+  isSigningInWithGoogle = true;
+  const run = (async () => {
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (credential?.accessToken) {
+        cachedDriveAccessToken = credential.accessToken;
+        cachedDriveTokenUid = result.user.uid;
+      } else {
+        cachedDriveAccessToken = null;
+        cachedDriveTokenUid = null;
+      }
+      notifyDriveAuthListeners();
+      return result.user;
+    } catch (error: unknown) {
+      if (isPopupCancelledError(error)) {
+        console.info('Google sign-in popup was closed or cancelled.');
+      } else if (isPopupBlockedError(error)) {
+        console.warn('Google sign-in popup was blocked by the browser.');
+      } else {
+        console.error('Google sign in error:', error);
+      }
+      throw error;
+    } finally {
+      isSigningInWithGoogle = false;
+      inFlightGoogleSignInPromise = null;
+    }
+  })();
+
+  inFlightGoogleSignInPromise = run;
+  return run;
 }
 
 /**
  * Prompts Google OAuth popup (must be called from a user gesture) to obtain/refresh
  * an in-memory Google Drive access token for Study Notes media sync.
  */
-export async function connectGoogleDrive(): Promise<{ user: User; accessToken: string }> {
-  isSigningInWithGoogle = true;
-  try {
-    const provider = new GoogleAuthProvider();
-    WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
-    const currentEmail = auth.currentUser?.email;
-    provider.setCustomParameters({
-      include_granted_scopes: 'true',
-      ...(currentEmail ? { login_hint: currentEmail } : { prompt: 'select_account' }),
-    });
-
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error(
-        'Google Drive permission was not granted. Please allow Google Drive access and try again.'
-      );
-    }
-
-    cachedDriveAccessToken = credential.accessToken;
-    cachedDriveTokenUid = result.user.uid;
-    notifyDriveAuthListeners();
-    return { user: result.user, accessToken: credential.accessToken };
-  } catch (error: unknown) {
-    const code = (error as { code?: string } | null)?.code;
-    if (code === 'auth/popup-closed-by-user') {
-      console.info('Google Drive connection popup was closed by user.');
-    } else {
-      console.error('Google Drive connection error:', error);
-    }
-    throw error;
-  } finally {
-    isSigningInWithGoogle = false;
+export function connectGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+  if (inFlightDriveConnectPromise) {
+    return inFlightDriveConnectPromise;
   }
+
+  isSigningInWithGoogle = true;
+  const provider = new GoogleAuthProvider();
+  WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
+  const currentEmail = auth.currentUser?.email;
+  provider.setCustomParameters({
+    include_granted_scopes: 'true',
+    ...(currentEmail ? { login_hint: currentEmail } : { prompt: 'select_account' }),
+  });
+
+  const run = (async () => {
+    try {
+      const result = await signInWithPopup(auth, provider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error(
+          'Google Drive permission was not granted. Please allow Google Drive access and try again.'
+        );
+      }
+
+      cachedDriveAccessToken = credential.accessToken;
+      cachedDriveTokenUid = result.user.uid;
+      notifyDriveAuthListeners();
+      return { user: result.user, accessToken: credential.accessToken };
+    } catch (error: unknown) {
+      if (isPopupCancelledError(error)) {
+        console.info('Google Drive connection popup was closed or cancelled.');
+      } else if (isPopupBlockedError(error)) {
+        console.warn('Google Drive connection popup was blocked by the browser.');
+      } else {
+        console.error('Google Drive connection error:', error);
+      }
+      throw error;
+    } finally {
+      isSigningInWithGoogle = false;
+      inFlightDriveConnectPromise = null;
+    }
+  })();
+
+  inFlightDriveConnectPromise = run;
+  return run;
 }
 
 /**

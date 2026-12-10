@@ -1,6 +1,6 @@
 import { Habit, HabitCompletion, Todo, UserSettings, Goal, SleepLog, ActiveSleepSession, SavingsGoal, SavingsTransaction, SavingsSettings } from './types';
 import { NotificationRecord, ReminderDefinition, NotificationSettings, AIDailyBriefing } from './notification-types';
-import { StudySession, ActiveStudyTimerState, StopwatchRecord, ActiveStopwatchState, StudyNote } from './study-types';
+import { StudySession, ActiveStudyTimerState, StopwatchRecord, ActiveStopwatchState, StudyNote, StudyMediaItem } from './study-types';
 import { getInitialSeedSleepLogs, DEFAULT_SLEEP_SETTINGS } from './sleep-service';
 import { DEFAULT_SAVINGS_SETTINGS } from './savings-service';
 
@@ -19,6 +19,7 @@ const ACTIVE_STUDY_TIMER_KEY = 'life_os_active_study_timer_v1';
 const STOPWATCH_RECORDS_STORAGE_KEY = 'life_os_stopwatch_records_v1';
 const ACTIVE_STOPWATCH_KEY = 'life_os_active_stopwatch_v1';
 const STUDY_NOTES_STORAGE_KEY = 'life_os_study_notes_v1';
+const STUDY_MEDIA_STORAGE_KEY = 'life_os_study_media_v1';
 const INITIALIZED_KEY = 'life_os_initialized_v2';
 const CACHED_USER_KEY = 'life_os_cached_uid';
 const DELETED_IDS_KEY = 'lifeos_deleted_ids_v1';
@@ -353,6 +354,7 @@ export const Storage = {
     this.saveStopwatchRecords([], uid || undefined);
     this.saveActiveStopwatch(null, uid || undefined);
     this.saveStudyNotes([], uid || undefined);
+    this.saveStudyMedia([], uid || undefined);
     localStorage.setItem(INITIALIZED_KEY, 'true');
   },
 
@@ -394,6 +396,7 @@ export const Storage = {
         studySessions: this.getStudySessions(uid),
         stopwatchRecords: this.getStopwatchRecords(uid),
         studyNotes: this.getStudyNotes(uid),
+        studyMedia: this.getStudyMedia(uid),
         settings: this.getSettings(),
       },
       null,
@@ -432,6 +435,9 @@ export const Storage = {
         }
         if (Array.isArray(parsed.studyNotes)) {
           this.saveStudyNotes(parsed.studyNotes, uid);
+        }
+        if (Array.isArray(parsed.studyMedia)) {
+          this.saveStudyMedia(parsed.studyMedia, uid);
         }
         if (parsed.settings) {
           this.saveSettings(parsed.settings);
@@ -535,6 +541,7 @@ export const Storage = {
         STOPWATCH_RECORDS_STORAGE_KEY,
         ACTIVE_STOPWATCH_KEY,
         STUDY_NOTES_STORAGE_KEY,
+        STUDY_MEDIA_STORAGE_KEY,
         DELETED_IDS_KEY,
         'lifeos_notifications_v1',
         'lifeos_reminders_v1',
@@ -966,6 +973,29 @@ export const Storage = {
       const uid = userId || this.getCachedUserId();
       const key = uid ? `${STUDY_NOTES_STORAGE_KEY}_${uid}` : STUDY_NOTES_STORAGE_KEY;
       localStorage.setItem(key, JSON.stringify(Array.isArray(notes) ? notes : []));
+    } catch {}
+  },
+
+  getStudyMedia(userId?: string): StudyMediaItem[] {
+    if (typeof window === 'undefined') return [];
+    try {
+      const uid = userId || this.getCachedUserId();
+      const key = uid ? `${STUDY_MEDIA_STORAGE_KEY}_${uid}` : STUDY_MEDIA_STORAGE_KEY;
+      const raw = localStorage.getItem(key);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  saveStudyMedia(items: StudyMediaItem[], userId?: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const uid = userId || this.getCachedUserId();
+      const key = uid ? `${STUDY_MEDIA_STORAGE_KEY}_${uid}` : STUDY_MEDIA_STORAGE_KEY;
+      localStorage.setItem(key, JSON.stringify(Array.isArray(items) ? items : []));
     } catch {}
   },
 };

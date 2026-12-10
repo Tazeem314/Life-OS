@@ -88,6 +88,10 @@ service cloud.firestore {
         allow read, write: if isOwner(userId);
       }
 
+      match /studyMedia/{mediaId} {
+        allow read, write: if isOwner(userId);
+      }
+
       match /deletions/{deletionId} {
         allow read, write: if isOwner(userId);
       }

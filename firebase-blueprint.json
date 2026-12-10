@@ -373,6 +373,33 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "title", "subject", "contentMarkdown", "createdAt", "updatedAt"]
+    },
+    "StudyMediaItem": {
+      "title": "StudyMediaItem",
+      "description": "Standalone saved photo, document, uploaded video, or external video link stored independently of study notes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "sourceType": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "notes": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "number" },
+        "storagePath": { "type": "string" },
+        "downloadUrl": { "type": "string" },
+        "storageLocation": { "type": "string" },
+        "uploadedAt": { "type": "string" },
+        "url": { "type": "string" },
+        "platform": { "type": "string" },
+        "embedUrl": { "type": "string" },
+        "legacyNoteId": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "sourceType", "kind", "title", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -458,7 +485,11 @@
     },
     "/users/{userId}/studyNotes/{noteId}": {
       "schema": "StudyNote",
-      "description": "User markdown study notes and attachment metadata"
+      "description": "User markdown study notes and metadata"
+    },
+    "/users/{userId}/studyMedia/{mediaId}": {
+      "schema": "StudyMediaItem",
+      "description": "Standalone saved study media items (photos, documents, videos, and video links)"
     }
   }
 }

@@ -43,6 +43,7 @@ import {
   StudyNote,
   StudyNoteAttachment,
   StudyNoteVideoLink,
+  StudyMediaItem,
   StudyDashboardSummary,
   StudyAnalyticsSummary,
   StudyAnalyticsRange,
@@ -67,6 +68,7 @@ import {
   formatStudyMinutes,
 } from '@/lib/study-service';
 import { deleteStudyAttachmentFile } from '@/lib/study-storage-service';
+import { extractDriveFileId, isDriveAttachmentPath } from '@/lib/study-drive-service';
 import {
   toggleTaskInGoal,
   toggleMilestoneInGoal,
@@ -707,6 +709,8 @@ import {
   signInWithGoogle,
   logoutUser,
   onAuthStateChanged,
+  isPopupBlockedError,
+  isPopupCancelledError,
   User,
 } from '@/lib/firebase';
 import {
@@ -737,6 +741,8 @@ import {
   deleteStopwatchRecordFromCloud,
   syncStudyNoteToCloud,
   deleteStudyNoteFromCloud,
+  syncStudyMediaToCloud,
+  deleteStudyMediaFromCloud,
   syncSettingsToCloud,
   uploadInitialDataToCloud,
   checkHasCloudData,
@@ -800,6 +806,9 @@ interface LifeOSContextType {
   logout: () => Promise<void>;
   syncNow: () => Promise<void>;
   pullFromCloud: () => Promise<void>;
+  popupBlockedMode: 'signin' | 'drive' | null;
+  reportPopupBlocked: (mode: 'signin' | 'drive') => void;
+  clearPopupBlocked: () => void;
 
   // Data State
   habits: Habit[];
@@ -931,6 +940,7 @@ interface LifeOSContextType {
   stopwatchRecords: StopwatchRecord[];
   activeStopwatch: ActiveStopwatchState | null;
   studyNotes: StudyNote[];
+  studyMedia: StudyMediaItem[];
   studyDashboardSummary: StudyDashboardSummary;
   getStudyAnalytics: (
     range: StudyAnalyticsRange,
@@ -968,6 +978,22 @@ interface LifeOSContextType {
     updates: Partial<Omit<StudyNote, 'id' | 'createdAt'>>
   ) => StudyNote | null;
   deleteStudyNote: (id: string) => Promise<void>;
+  addStudyMediaItem: (
+    item: StudyMediaItem,
+    options?: { silent?: boolean }
+  ) => StudyMediaItem;
+  addStudyMediaBatch: (
+    items: StudyMediaItem[],
+    options?: { onlyIfMissing?: boolean; respectDeletions?: boolean; silent?: boolean }
+  ) => StudyMediaItem[];
+  updateStudyMediaItem: (
+    id: string,
+    updates: Partial<Omit<StudyMediaItem, 'id' | 'createdAt'>>
+  ) => StudyMediaItem | null;
+  deleteStudyMediaItem: (
+    id: string,
+    options?: { deleteRemoteFile?: boolean; silent?: boolean }
+  ) => Promise<void>;
 }
 
 const LifeOSContext = createContext<LifeOSContextType | null>(null);
@@ -1008,10 +1034,29 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
   const [stopwatchRecords, setStopwatchRecords] = useState<StopwatchRecord[]>([]);
   const [activeStopwatch, setActiveStopwatch] = useState<ActiveStopwatchState | null>(null);
   const [studyNotes, setStudyNotes] = useState<StudyNote[]>([]);
+  const [studyMedia, setStudyMedia] = useState<StudyMediaItem[]>([]);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  const [activeTab, setActiveTabState] = useState<ActiveTab>('dashboard');
   const [selectedDate, setSelectedDate] = useState<string>(getTodayKey);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [popupBlockedMode, setPopupBlockedMode] = useState<'signin' | 'drive' | null>(null);
+
+  const reportPopupBlocked = useCallback((mode: 'signin' | 'drive') => {
+    setPopupBlockedMode(mode);
+  }, []);
+
+  const clearPopupBlocked = useCallback(() => {
+    setPopupBlockedMode(null);
+  }, []);
+
+  const setActiveTab = useCallback((tab: ActiveTab) => {
+    setActiveTabState(tab);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.setItem('lifeos_active_tab_v1', tab);
+      } catch {}
+    }
+  }, []);
 
   // State refs to guarantee fresh data in asynchronous callbacks
   const userRef = useRef<User | null>(null);
@@ -1033,6 +1078,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
   const stopwatchRecordsRef = useRef<StopwatchRecord[]>(stopwatchRecords);
   const activeStopwatchRef = useRef<ActiveStopwatchState | null>(activeStopwatch);
   const studyNotesRef = useRef<StudyNote[]>(studyNotes);
+  const studyMediaRef = useRef<StudyMediaItem[]>(studyMedia);
   const isWakingRef = useRef<boolean>(false);
   const deletionsRef = useRef<Map<string, string>>(new Map());
   const pendingDeletedNotifIdsRef = useRef<Set<string>>(new Set());
@@ -1069,6 +1115,159 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => { stopwatchRecordsRef.current = stopwatchRecords; }, [stopwatchRecords]);
   useEffect(() => { activeStopwatchRef.current = activeStopwatch; }, [activeStopwatch]);
   useEffect(() => { studyNotesRef.current = studyNotes; }, [studyNotes]);
+  useEffect(() => { studyMediaRef.current = studyMedia; }, [studyMedia]);
+
+  const persistStudyNotes = useCallback((next: StudyNote[]) => {
+    studyNotesRef.current = next;
+    setStudyNotes(next);
+    const uid = auth.currentUser?.uid || userRef.current?.uid || Storage.getCachedUserId() || undefined;
+    Storage.saveStudyNotes(next, uid);
+  }, []);
+
+  const persistStudyMedia = useCallback((next: StudyMediaItem[]) => {
+    studyMediaRef.current = next;
+    setStudyMedia(next);
+    const uid = auth.currentUser?.uid || userRef.current?.uid || Storage.getCachedUserId() || undefined;
+    Storage.saveStudyMedia(next, uid);
+  }, []);
+
+  const promoteLegacyNoteMediaToVault = useCallback(
+    (
+      notes: StudyNote[],
+      uid?: string,
+      deletionsMap?: Map<string, string>,
+      syncNewToCloud = false
+    ) => {
+      if (!notes || notes.length === 0) return;
+      const localDeleted = Storage.getDeletedIds();
+      const dels = deletionsMap ?? deletionsRef.current;
+      const isDeletedId = (id: string) => localDeleted.has(id) || dels.has(id);
+
+      const existing = studyMediaRef.current;
+      const existingIds = new Set(existing.map((m) => m.id));
+      const existingStoragePaths = new Set(
+        existing.filter((m) => m.storagePath).map((m) => m.storagePath)
+      );
+      const existingDriveIds = new Set(
+        existing
+          .filter((m) => isDriveAttachmentPath(m.storagePath))
+          .map((m) => extractDriveFileId(m.storagePath))
+      );
+      const existingVideoUrls = new Set(
+        existing.filter((m) => m.sourceType === 'video_link' && m.url).map((m) => m.url!)
+      );
+
+      const promoted: StudyMediaItem[] = [];
+
+      for (const note of notes) {
+        if (!note) continue;
+        for (const att of note.attachments || []) {
+          if (!att || !att.id) continue;
+          const isDrive = isDriveAttachmentPath(att.storagePath);
+          const driveFileId = isDrive ? extractDriveFileId(att.storagePath) : '';
+          const candidateId = isDrive ? `media_gdrive_${driveFileId}` : `media_att_${att.id}`;
+          const legacyAttTombstone = `media_att_${att.id}`;
+
+          if (
+            isDeletedId(candidateId) ||
+            isDeletedId(legacyAttTombstone) ||
+            isDeletedId(att.id) ||
+            (driveFileId && isDeletedId(`gdrive_${driveFileId}`))
+          ) {
+            continue;
+          }
+
+          if (
+            existingIds.has(candidateId) ||
+            (att.storagePath && existingStoragePaths.has(att.storagePath)) ||
+            (driveFileId && existingDriveIds.has(driveFileId))
+          ) {
+            continue;
+          }
+
+          const ts = att.uploadedAt || note.updatedAt || note.createdAt || new Date().toISOString();
+          const item: StudyMediaItem = {
+            id: candidateId,
+            userId: uid || note.userId,
+            sourceType: 'file',
+            kind: att.kind,
+            title: att.fileName,
+            fileName: att.fileName,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            storagePath: att.storagePath,
+            downloadUrl: att.downloadUrl,
+            storageLocation: att.storageLocation,
+            uploadedAt: att.uploadedAt || ts,
+            legacyNoteId: note.id,
+            createdAt: ts,
+            updatedAt: ts,
+          };
+          promoted.push(item);
+          existingIds.add(item.id);
+          if (item.storagePath) existingStoragePaths.add(item.storagePath);
+          if (driveFileId) existingDriveIds.add(driveFileId);
+        }
+
+        for (const vlink of note.videoLinks || []) {
+          if (!vlink || !vlink.id || !vlink.url) continue;
+          const candidateId = `media_vlink_${vlink.id}`;
+          if (isDeletedId(candidateId) || isDeletedId(vlink.id)) continue;
+          if (existingIds.has(candidateId) || existingVideoUrls.has(vlink.url)) continue;
+
+          const ts = vlink.addedAt || note.updatedAt || note.createdAt || new Date().toISOString();
+          const item: StudyMediaItem = {
+            id: candidateId,
+            userId: uid || note.userId,
+            sourceType: 'video_link',
+            kind: 'video',
+            title:
+              vlink.title ||
+              (vlink.platform === 'youtube' ? 'YouTube Video' : 'Saved Video Link'),
+            fileName: vlink.title || vlink.url,
+            mimeType: 'text/uri-list',
+            sizeBytes: 0,
+            storagePath: vlink.url,
+            downloadUrl: vlink.url,
+            storageLocation: 'cloud',
+            uploadedAt: vlink.addedAt || ts,
+            url: vlink.url,
+            platform: vlink.platform,
+            embedUrl: vlink.embedUrl,
+            legacyNoteId: note.id,
+            createdAt: vlink.addedAt || ts,
+            updatedAt: ts,
+          };
+          promoted.push(item);
+          existingIds.add(item.id);
+          existingVideoUrls.add(vlink.url);
+        }
+      }
+
+      if (promoted.length === 0) return;
+
+      const next = [...promoted, ...existing].sort((a, b) =>
+        (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
+      );
+      persistStudyMedia(next);
+
+      if (syncNewToCloud && uid) {
+        promoted.forEach((item) => {
+          syncStudyMediaToCloud(uid, item).catch(() => {});
+        });
+        Storage.markSynced(
+          promoted.map((m) => m.id),
+          uid
+        );
+      }
+    },
+    [persistStudyMedia]
+  );
+
+  const promoteLegacyNoteMediaRef = useRef(promoteLegacyNoteMediaToVault);
+  useEffect(() => {
+    promoteLegacyNoteMediaRef.current = promoteLegacyNoteMediaToVault;
+  }, [promoteLegacyNoteMediaToVault]);
 
   const persistGoals = useCallback((newGoals: Goal[]) => {
     setGoals(newGoals);
@@ -1130,6 +1329,29 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         setSettings(savedSettings);
 
         try {
+          const savedTab = window.sessionStorage.getItem('lifeos_active_tab_v1') as ActiveTab | null;
+          const validTabs: readonly ActiveTab[] = [
+            'dashboard',
+            'habits',
+            'todos',
+            'study_timer',
+            'stopwatch',
+            'study_analytics',
+            'study_notes',
+            'goals',
+            'savings',
+            'sleep',
+            'notifications',
+            'calendar',
+            'progress',
+            'settings',
+          ];
+          if (savedTab && validTabs.includes(savedTab)) {
+            setActiveTabState(savedTab);
+          }
+        } catch {}
+
+        try {
           const initialUid = auth.currentUser?.uid || Storage.getCachedUserId() || undefined;
           const dismissed = Storage.getDismissedNotificationKeys(initialUid);
           const clearedAt = Storage.getNotificationsClearedAt(initialUid);
@@ -1188,6 +1410,14 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           const storedStudyNotes = Storage.getStudyNotes(initialUid);
           setStudyNotes(storedStudyNotes);
           studyNotesRef.current = storedStudyNotes;
+
+          const storedStudyMedia = Storage.getStudyMedia(initialUid);
+          setStudyMedia(storedStudyMedia);
+          studyMediaRef.current = storedStudyMedia;
+
+          if (storedStudyNotes.length > 0) {
+            promoteLegacyNoteMediaRef.current(storedStudyNotes, initialUid, undefined, false);
+          }
         } catch {}
       } catch (err) {
         console.warn('Failed to load local storage state:', err);
@@ -1398,6 +1628,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           activeStopwatchRef.current = null;
           setStudyNotes([]);
           studyNotesRef.current = [];
+          setStudyMedia([]);
+          studyMediaRef.current = [];
           deletionsRef.current = new Map();
           pendingDeletedNotifIdsRef.current.clear();
           dismissedNotifKeysRef.current.clear();
@@ -1982,6 +2214,38 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             if (isAuthoritative && newToUpload.length > 0 && !isAccountSwitchActive) {
               newToUpload.forEach((n) => syncStudyNoteToCloud(currentUser.uid, n));
             }
+            promoteLegacyNoteMediaRef.current(merged, currentUser.uid, deletionsRef.current, isAuthoritative);
+          },
+          onStudyMedia: (cloudMedia, meta) => {
+            if (!isEffectActive || gen !== authGeneration || userRef.current?.uid !== currentUser.uid) return;
+            if (!cloudMedia || meta?.hasPendingWrites) return;
+            const isAuthoritative = !meta?.fromCache;
+            const synced = Storage.getSyncedIds(currentUser.uid);
+            const pendingIds = getPendingWriteIds('study_media', currentUser.uid);
+            const currentLocal = isAccountSwitchActive
+              ? []
+              : studyMediaRef.current.length > 0
+                ? studyMediaRef.current
+                : Storage.getStudyMedia(currentUser.uid);
+            const { merged, newToUpload } = mergeRemoteTimestampedEntities(
+              currentLocal,
+              cloudMedia,
+              synced,
+              pendingIds,
+              'study_media',
+              isAuthoritative,
+              deletionsRef.current
+            );
+            merged.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+            setStudyMedia(merged);
+            studyMediaRef.current = merged;
+            Storage.saveStudyMedia(merged, currentUser.uid);
+            if (isAuthoritative) {
+              Storage.markSynced(merged.map((m) => m.id), currentUser.uid);
+            }
+            if (isAuthoritative && newToUpload.length > 0 && !isAccountSwitchActive) {
+              newToUpload.forEach((m) => syncStudyMediaToCloud(currentUser.uid, m));
+            }
           },
         });
 
@@ -2045,6 +2309,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         activeStopwatchRef.current = null;
         setStudyNotes([]);
         studyNotesRef.current = [];
+        setStudyMedia([]);
+        studyMediaRef.current = [];
 
         if (unsubscribeFirestore) {
           unsubscribeFirestore();
@@ -2173,6 +2439,27 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
               if (notesMerge.newToUpload.length > 0) {
                 notesMerge.newToUpload.forEach((n) => syncStudyNoteToCloud(uid, n));
               }
+              promoteLegacyNoteMediaRef.current(notesMerge.merged, uid, deletions, true);
+            }
+            if (cloudData.studyMedia !== null) {
+              const pendingMedia = getPendingWriteIds('study_media', uid);
+              const mediaMerge = mergeRemoteTimestampedEntities(
+                studyMediaRef.current,
+                cloudData.studyMedia,
+                synced,
+                pendingMedia,
+                'study_media',
+                true,
+                deletions
+              );
+              mediaMerge.merged.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+              setStudyMedia(mediaMerge.merged);
+              studyMediaRef.current = mediaMerge.merged;
+              Storage.saveStudyMedia(mediaMerge.merged, uid);
+              Storage.markSynced(mediaMerge.merged.map((m) => m.id), uid);
+              if (mediaMerge.newToUpload.length > 0) {
+                mediaMerge.newToUpload.forEach((m) => syncStudyMediaToCloud(uid, m));
+              }
             }
             if (cloudData.settings) {
               const currentLocalSettings = settingsRef.current || Storage.getSettings();
@@ -2272,9 +2559,12 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
 
   // Sign in with Google (Gmail)
   const loginWithGoogle = useCallback(async () => {
+    // Initiate popup synchronously on user gesture before updating React state
+    const signInPromise = signInWithGoogle();
+    setAuthLoading(true);
     try {
-      setAuthLoading(true);
-      const signedInUser = await signInWithGoogle();
+      const signedInUser = await signInPromise;
+      setPopupBlockedMode(null);
       userRef.current = signedInUser;
       setUser(signedInUser);
       Storage.setCachedUserId(signedInUser.uid);
@@ -2364,6 +2654,20 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             Storage.saveStudyNotes(rawCloudData.studyNotes, signedInUser.uid);
             Storage.markSynced(rawCloudData.studyNotes.map((n) => n.id), signedInUser.uid);
           }
+          if (rawCloudData.studyMedia && rawCloudData.studyMedia.length > 0) {
+            setStudyMedia(rawCloudData.studyMedia);
+            studyMediaRef.current = rawCloudData.studyMedia;
+            Storage.saveStudyMedia(rawCloudData.studyMedia, signedInUser.uid);
+            Storage.markSynced(rawCloudData.studyMedia.map((m) => m.id), signedInUser.uid);
+          }
+          if (rawCloudData.studyNotes && rawCloudData.studyNotes.length > 0) {
+            promoteLegacyNoteMediaRef.current(
+              rawCloudData.studyNotes,
+              signedInUser.uid,
+              rawCloudData.deletions,
+              true
+            );
+          }
           if (rawCloudData.stopwatchRecords && rawCloudData.stopwatchRecords.length > 0) {
             setStopwatchRecords(rawCloudData.stopwatchRecords);
             stopwatchRecordsRef.current = rawCloudData.stopwatchRecords;
@@ -2388,9 +2692,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         title: 'Gmail Connected & Auto-Synced',
         message: `Welcome, ${signedInUser.displayName || signedInUser.email}! Changes will now sync instantly across all devices.`,
       });
-    } catch (error: any) {
-      if (error?.code === 'auth/popup-closed-by-user') {
-        console.info('Sign in cancelled by user.');
+    } catch (error: unknown) {
+      if (isPopupCancelledError(error)) {
         showToast({
           type: 'info',
           title: 'Sign In Cancelled',
@@ -2398,14 +2701,24 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         });
         return;
       }
+
+      if (isPopupBlockedError(error)) {
+        setPopupBlockedMode('signin');
+        showToast({
+          type: 'info',
+          title: 'Pop-up Blocked by Browser',
+          message: 'Use the Open in New Tab option or allow pop-ups in your browser settings.',
+        });
+        return;
+      }
+
       console.error('Sign in failed:', error);
       let errorMsg = 'Failed to sign in with Google. Please try again.';
-      if (error?.code === 'auth/popup-blocked') {
-        errorMsg = 'Sign-in popup was blocked by browser. Please enable popups or open the app in a new tab.';
-      } else if (error?.code === 'auth/unauthorized-domain') {
+      const errObj = error as { code?: string; message?: string } | null;
+      if (errObj?.code === 'auth/unauthorized-domain') {
         errorMsg = 'This domain is not authorized in Firebase Console. Add this domain under Authentication > Settings > Authorized domains.';
-      } else if (error?.message) {
-        errorMsg = error.message.replace('Firebase: ', '');
+      } else if (errObj?.message) {
+        errorMsg = errObj.message.replace('Firebase: ', '');
       }
       showToast({
         type: 'error',
@@ -2475,6 +2788,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       activeStopwatchRef.current = null;
       setStudyNotes([]);
       studyNotesRef.current = [];
+      setStudyMedia([]);
+      studyMediaRef.current = [];
 
       showToast({
         type: 'info',
@@ -2670,6 +2985,65 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           studyMerge.newToUpload.forEach((s) => newUploadOps.push(syncStudySessionToCloud(uid, s)));
         }
 
+        if (cloudData.stopwatchRecords !== null) {
+          const pendingSw = getPendingWriteIds('stopwatch_record', uid);
+          const swMerge = mergeRemoteTimestampedEntities(
+            stopwatchRecordsRef.current,
+            cloudData.stopwatchRecords,
+            synced,
+            pendingSw,
+            'stopwatch_record',
+            true,
+            deletions
+          );
+          swMerge.merged.sort((a, b) => b.startTimestamp - a.startTimestamp);
+          setStopwatchRecords(swMerge.merged);
+          stopwatchRecordsRef.current = swMerge.merged;
+          Storage.saveStopwatchRecords(swMerge.merged, uid);
+          Storage.markSynced(swMerge.merged.map((r) => r.id), uid);
+          swMerge.newToUpload.forEach((r) => newUploadOps.push(syncStopwatchRecordToCloud(uid, r)));
+        }
+
+        if (cloudData.studyNotes !== null) {
+          const pendingNotes = getPendingWriteIds('study_note', uid);
+          const notesMerge = mergeRemoteTimestampedEntities(
+            studyNotesRef.current,
+            cloudData.studyNotes,
+            synced,
+            pendingNotes,
+            'study_note',
+            true,
+            deletions
+          );
+          notesMerge.merged.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          setStudyNotes(notesMerge.merged);
+          studyNotesRef.current = notesMerge.merged;
+          Storage.saveStudyNotes(notesMerge.merged, uid);
+          Storage.markSynced(notesMerge.merged.map((n) => n.id), uid);
+          notesMerge.newToUpload.forEach((n) => newUploadOps.push(syncStudyNoteToCloud(uid, n)));
+        }
+
+        if (cloudData.studyMedia !== null) {
+          const pendingMedia = getPendingWriteIds('study_media', uid);
+          const mediaMerge = mergeRemoteTimestampedEntities(
+            studyMediaRef.current,
+            cloudData.studyMedia,
+            synced,
+            pendingMedia,
+            'study_media',
+            true,
+            deletions
+          );
+          mediaMerge.merged.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+          setStudyMedia(mediaMerge.merged);
+          studyMediaRef.current = mediaMerge.merged;
+          Storage.saveStudyMedia(mediaMerge.merged, uid);
+          Storage.markSynced(mediaMerge.merged.map((m) => m.id), uid);
+          mediaMerge.newToUpload.forEach((m) => newUploadOps.push(syncStudyMediaToCloud(uid, m)));
+        }
+
+        promoteLegacyNoteMediaRef.current(studyNotesRef.current, uid, deletions, true);
+
         const syncTimerRes = await fetchActiveStudyTimerFromServer(uid);
         reconcileActiveStudyTimerFromCloud(
           uid,
@@ -2792,6 +3166,33 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           Storage.saveStudySessions(rawCloudData.studySessions, userRef.current.uid);
         }
 
+        if (Array.isArray(rawCloudData.stopwatchRecords)) {
+          setStopwatchRecords(rawCloudData.stopwatchRecords);
+          stopwatchRecordsRef.current = rawCloudData.stopwatchRecords;
+          Storage.saveStopwatchRecords(rawCloudData.stopwatchRecords, userRef.current.uid);
+        }
+
+        if (Array.isArray(rawCloudData.studyNotes)) {
+          setStudyNotes(rawCloudData.studyNotes);
+          studyNotesRef.current = rawCloudData.studyNotes;
+          Storage.saveStudyNotes(rawCloudData.studyNotes, userRef.current.uid);
+        }
+
+        if (Array.isArray(rawCloudData.studyMedia)) {
+          setStudyMedia(rawCloudData.studyMedia);
+          studyMediaRef.current = rawCloudData.studyMedia;
+          Storage.saveStudyMedia(rawCloudData.studyMedia, userRef.current.uid);
+        }
+
+        if (Array.isArray(rawCloudData.studyNotes)) {
+          promoteLegacyNoteMediaRef.current(
+            rawCloudData.studyNotes,
+            userRef.current.uid,
+            rawCloudData.deletions,
+            true
+          );
+        }
+
         const pullTimerRes = await fetchActiveStudyTimerFromServer(userRef.current.uid);
         reconcileActiveStudyTimerFromCloud(
           userRef.current.uid,
@@ -2811,6 +3212,9 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
             ...(Array.isArray(rawCloudData.goals) ? rawCloudData.goals.map((g) => g.id) : []),
             ...(Array.isArray(rawCloudData.sleepLogs) ? rawCloudData.sleepLogs.map((s) => s.id) : []),
             ...(Array.isArray(rawCloudData.studySessions) ? rawCloudData.studySessions.map((s) => s.id) : []),
+            ...(Array.isArray(rawCloudData.stopwatchRecords) ? rawCloudData.stopwatchRecords.map((r) => r.id) : []),
+            ...(Array.isArray(rawCloudData.studyNotes) ? rawCloudData.studyNotes.map((n) => n.id) : []),
+            ...(Array.isArray(rawCloudData.studyMedia) ? rawCloudData.studyMedia.map((m) => m.id) : []),
           ],
           userRef.current.uid
         );
@@ -4464,6 +4868,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     const sessionsToDelete = studySessionsRef.current;
     const stopwatchToDelete = stopwatchRecordsRef.current;
     const notesToDelete = studyNotesRef.current;
+    const mediaToDelete = studyMediaRef.current;
     const activeTimerToDelete = activeStudyTimerRef.current;
 
     Storage.clearAllData();
@@ -4472,10 +4877,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       Storage.markDeleted(tombstoneId);
       deletionsRef.current.set(tombstoneId, new Date().toISOString());
     }
-    notesToDelete.forEach((n) => {
-      n.attachments?.forEach((att) => {
-        deleteStudyAttachmentFile(att.storagePath).catch(() => {});
-      });
+    mediaToDelete.forEach((m) => {
+      if (m.sourceType === 'file' && m.storagePath) {
+        deleteStudyAttachmentFile(m.storagePath).catch(() => {});
+      }
     });
     setHabits([]);
     setCompletions([]);
@@ -4493,6 +4898,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     activeStopwatchRef.current = null;
     setStudyNotes([]);
     studyNotesRef.current = [];
+    setStudyMedia([]);
+    studyMediaRef.current = [];
     setSettings(INITIAL_SETTINGS);
     setSelectedDate(getTodayKey());
 
@@ -4507,6 +4914,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       syncActiveStudyTimerToCloud(uid, null, true, activeTimerToDelete?.sessionId).catch(() => {});
       stopwatchToDelete.forEach((r) => deleteStopwatchRecordFromCloud(uid, r.id));
       notesToDelete.forEach((n) => deleteStudyNoteFromCloud(uid, n.id));
+      mediaToDelete.forEach((m) => deleteStudyMediaFromCloud(uid, m.id));
     }
 
     showToast({
@@ -4533,6 +4941,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         const loadedStudySessions = Storage.getStudySessions(uid);
         const loadedStopwatchRecords = Storage.getStopwatchRecords(uid);
         const loadedStudyNotes = Storage.getStudyNotes(uid);
+        const loadedStudyMedia = Storage.getStudyMedia(uid);
 
         setHabits(loadedHabits);
         setCompletions(loadedCompletions);
@@ -4545,6 +4954,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         stopwatchRecordsRef.current = loadedStopwatchRecords;
         setStudyNotes(loadedStudyNotes);
         studyNotesRef.current = loadedStudyNotes;
+        setStudyMedia(loadedStudyMedia);
+        studyMediaRef.current = loadedStudyMedia;
 
         if (userRef.current) {
           const activeUid = userRef.current.uid;
@@ -4559,6 +4970,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
           loadedStudySessions.forEach((s) => syncStudySessionToCloud(activeUid, s));
           loadedStopwatchRecords.forEach((r) => syncStopwatchRecordToCloud(activeUid, r));
           loadedStudyNotes.forEach((n) => syncStudyNoteToCloud(activeUid, n));
+          loadedStudyMedia.forEach((m) => syncStudyMediaToCloud(activeUid, m));
         }
 
         showToast({
@@ -5772,13 +6184,6 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     Storage.saveActiveStopwatch(next, uid);
   }, []);
 
-  const persistStudyNotes = useCallback((next: StudyNote[]) => {
-    studyNotesRef.current = next;
-    setStudyNotes(next);
-    const uid = auth.currentUser?.uid || userRef.current?.uid || Storage.getCachedUserId() || undefined;
-    Storage.saveStudyNotes(next, uid);
-  }, []);
-
   const startStudyTimer = useCallback(
     (
       taskId?: string | null,
@@ -6330,8 +6735,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         ...input,
         id,
         userId: uid,
-        title: input.title.trim() || 'Untitled Study Note',
-        subject: input.subject.trim() || 'General Study',
+        title: input.title.trim() || 'Untitled Note',
+        subject: input.subject.trim() || 'General',
         contentMarkdown: input.contentMarkdown || '',
         tags: Array.isArray(input.tags) ? input.tags : [],
         isPinned: Boolean(input.isPinned),
@@ -6349,7 +6754,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
 
       showToast({
         type: 'success',
-        title: 'Study Note Saved',
+        title: 'Note Saved',
         message: `"${newNote.title}" saved under ${newNote.subject}.`,
       });
       return newNote;
@@ -6369,8 +6774,8 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
         ...existing,
         ...updates,
         id,
-        title: updates.title !== undefined ? updates.title.trim() || 'Untitled Study Note' : existing.title,
-        subject: updates.subject !== undefined ? updates.subject.trim() || 'General Study' : existing.subject,
+        title: updates.title !== undefined ? updates.title.trim() || 'Untitled Note' : existing.title,
+        subject: updates.subject !== undefined ? updates.subject.trim() || 'General' : existing.subject,
         updatedAt: nowIso,
       };
       const next = studyNotesRef.current.map((n) => (n.id === id ? updatedNote : n));
@@ -6384,11 +6789,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
   const deleteStudyNote = useCallback(
     async (id: string) => {
       const existing = studyNotesRef.current.find((n) => n.id === id);
-      if (existing && existing.attachments.length > 0) {
-        await Promise.allSettled(
-          existing.attachments.map((att) => deleteStudyAttachmentFile(att.storagePath))
-        );
-      }
+      // Never delete Drive/local media files when deleting a written note — Saved Media is completely independent.
       const nowIso = new Date().toISOString();
       Storage.unmarkSynced(id);
       Storage.markDeleted(id);
@@ -6398,11 +6799,280 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
       syncToCloudNow((activeUid) => deleteStudyNoteFromCloud(activeUid, id));
       showToast({
         type: 'info',
-        title: 'Study Note Deleted',
-        message: existing ? `"${existing.title}" and attachments deleted.` : 'Note deleted.',
+        title: 'Note Deleted',
+        message: existing ? `"${existing.title}" removed. Your Saved Media files stay safe.` : 'Note deleted.',
       });
     },
     [persistStudyNotes, syncToCloudNow, showToast]
+  );
+
+  const addStudyMediaItem = useCallback(
+    (item: StudyMediaItem, options?: { silent?: boolean }): StudyMediaItem => {
+      const nowIso = new Date().toISOString();
+      const uid = auth.currentUser?.uid || userRef.current?.uid || undefined;
+      const normalized: StudyMediaItem = {
+        ...item,
+        userId: uid || item.userId,
+        createdAt: item.createdAt || nowIso,
+        updatedAt: item.updatedAt || nowIso,
+      };
+
+      const extraCleared: string[] = [];
+      Storage.unmarkDeleted(normalized.id);
+      deletionsRef.current.delete(normalized.id);
+      if (isDriveAttachmentPath(normalized.storagePath)) {
+        const driveId = `gdrive_${extractDriveFileId(normalized.storagePath)}`;
+        Storage.unmarkDeleted(driveId);
+        deletionsRef.current.delete(driveId);
+        extraCleared.push(driveId);
+      }
+
+      const existingIdx = studyMediaRef.current.findIndex((m) => m.id === normalized.id);
+      const next =
+        existingIdx >= 0
+          ? studyMediaRef.current.map((m) => (m.id === normalized.id ? normalized : m))
+          : [normalized, ...studyMediaRef.current];
+      next.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+
+      persistStudyMedia(next);
+      syncToCloudNow((activeUid) =>
+        syncStudyMediaToCloud(activeUid, normalized, true, extraCleared)
+      );
+
+      if (!options?.silent) {
+        showToast({
+          type: 'success',
+          title: 'Saved to Media Vault',
+          message: `"${normalized.title || normalized.fileName}" added to Saved Media.`,
+        });
+      }
+      return normalized;
+    },
+    [persistStudyMedia, syncToCloudNow, showToast]
+  );
+
+  const addStudyMediaBatch = useCallback(
+    (
+      items: StudyMediaItem[],
+      options?: { onlyIfMissing?: boolean; respectDeletions?: boolean; silent?: boolean }
+    ): StudyMediaItem[] => {
+      if (!items || items.length === 0) return [];
+      const nowIso = new Date().toISOString();
+      const uid = auth.currentUser?.uid || userRef.current?.uid || undefined;
+      const localDeleted = Storage.getDeletedIds();
+      const deletions = deletionsRef.current;
+
+      const existing = studyMediaRef.current;
+      const existingIds = new Set(existing.map((m) => m.id));
+      const existingStoragePaths = new Set(
+        existing.filter((m) => m.storagePath).map((m) => m.storagePath)
+      );
+      const existingDriveIds = new Set(
+        existing
+          .filter((m) => isDriveAttachmentPath(m.storagePath))
+          .map((m) => extractDriveFileId(m.storagePath))
+      );
+      const existingUrls = new Set(
+        existing.filter((m) => m.sourceType === 'video_link' && m.url).map((m) => m.url!)
+      );
+
+      const added: StudyMediaItem[] = [];
+      for (const raw of items) {
+        if (!raw || !raw.id) continue;
+        const driveFileId = isDriveAttachmentPath(raw.storagePath)
+          ? extractDriveFileId(raw.storagePath)
+          : '';
+
+        if (options?.respectDeletions) {
+          if (
+            localDeleted.has(raw.id) ||
+            deletions.has(raw.id) ||
+            (driveFileId &&
+              (localDeleted.has(`gdrive_${driveFileId}`) ||
+                deletions.has(`gdrive_${driveFileId}`)))
+          ) {
+            continue;
+          }
+        }
+
+        const alreadyExists =
+          existingIds.has(raw.id) ||
+          (raw.storagePath && existingStoragePaths.has(raw.storagePath)) ||
+          (driveFileId && existingDriveIds.has(driveFileId)) ||
+          (raw.sourceType === 'video_link' && raw.url && existingUrls.has(raw.url));
+
+        if (alreadyExists && options?.onlyIfMissing !== false) {
+          continue;
+        }
+
+        const normalized: StudyMediaItem = {
+          ...raw,
+          userId: uid || raw.userId,
+          createdAt: raw.createdAt || nowIso,
+          updatedAt: raw.updatedAt || nowIso,
+        };
+
+        if (!options?.respectDeletions) {
+          Storage.unmarkDeleted(normalized.id);
+          deletionsRef.current.delete(normalized.id);
+          if (driveFileId) {
+            Storage.unmarkDeleted(`gdrive_${driveFileId}`);
+            deletionsRef.current.delete(`gdrive_${driveFileId}`);
+          }
+        }
+
+        added.push(normalized);
+        existingIds.add(normalized.id);
+        if (normalized.storagePath) existingStoragePaths.add(normalized.storagePath);
+        if (driveFileId) existingDriveIds.add(driveFileId);
+        if (normalized.url) existingUrls.add(normalized.url);
+      }
+
+      if (added.length === 0) return [];
+
+      const next = [...added, ...existing].sort((a, b) =>
+        (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
+      );
+      persistStudyMedia(next);
+      syncToCloudNow(async (activeUid) => {
+        await Promise.allSettled(
+          added.map((item) => {
+            const extraCleared = isDriveAttachmentPath(item.storagePath)
+              ? [`gdrive_${extractDriveFileId(item.storagePath)}`]
+              : undefined;
+            return syncStudyMediaToCloud(activeUid, item, true, extraCleared);
+          })
+        );
+      });
+
+      if (!options?.silent) {
+        showToast({
+          type: 'success',
+          title: 'Saved to Media Vault',
+          message: `${added.length} item${added.length > 1 ? 's' : ''} added to Saved Media.`,
+        });
+      }
+      return added;
+    },
+    [persistStudyMedia, syncToCloudNow, showToast]
+  );
+
+  const updateStudyMediaItem = useCallback(
+    (
+      id: string,
+      updates: Partial<Omit<StudyMediaItem, 'id' | 'createdAt'>>
+    ): StudyMediaItem | null => {
+      const existing = studyMediaRef.current.find((m) => m.id === id);
+      if (!existing) return null;
+      const nowIso = new Date().toISOString();
+      const updated: StudyMediaItem = {
+        ...existing,
+        ...updates,
+        id,
+        updatedAt: nowIso,
+      };
+      const next = studyMediaRef.current.map((m) => (m.id === id ? updated : m));
+      persistStudyMedia(next);
+      syncToCloudNow((activeUid) => syncStudyMediaToCloud(activeUid, updated));
+      return updated;
+    },
+    [persistStudyMedia, syncToCloudNow]
+  );
+
+  const deleteStudyMediaItem = useCallback(
+    async (
+      id: string,
+      options?: { deleteRemoteFile?: boolean; silent?: boolean }
+    ) => {
+      const existing = studyMediaRef.current.find((m) => m.id === id);
+      const nowIso = new Date().toISOString();
+      const extraTombstones: string[] = [];
+
+      if (existing) {
+        if (isDriveAttachmentPath(existing.storagePath)) {
+          const driveId = extractDriveFileId(existing.storagePath);
+          extraTombstones.push(`gdrive_${driveId}`);
+        }
+        if (existing.id.startsWith('media_att_')) {
+          extraTombstones.push(existing.id.slice('media_att_'.length));
+        } else if (existing.id.startsWith('media_vlink_')) {
+          extraTombstones.push(existing.id.slice('media_vlink_'.length));
+        }
+      }
+
+      Storage.unmarkSynced(id);
+      Storage.markDeleted(id);
+      deletionsRef.current.set(id, nowIso);
+      for (const tid of extraTombstones) {
+        Storage.markDeleted(tid);
+        deletionsRef.current.set(tid, nowIso);
+      }
+
+      const nextMedia = studyMediaRef.current.filter((m) => m.id !== id);
+      persistStudyMedia(nextMedia);
+
+      // Clean any legacy note reference pointing to the same deleted media so it never re-promotes
+      if (existing) {
+        const legacyRawId = existing.id.startsWith('media_att_')
+          ? existing.id.slice('media_att_'.length)
+          : existing.id.startsWith('media_vlink_')
+            ? existing.id.slice('media_vlink_'.length)
+            : '';
+        const notesToClean = studyNotesRef.current.filter((n) => {
+          const hasAtt = (n.attachments || []).some(
+            (a) => a.id === legacyRawId || (existing.storagePath && a.storagePath === existing.storagePath)
+          );
+          const hasVlink = (n.videoLinks || []).some(
+            (v) => v.id === legacyRawId || (existing.url && v.url === existing.url)
+          );
+          return hasAtt || hasVlink;
+        });
+
+        if (notesToClean.length > 0) {
+          const cleanedNotes: StudyNote[] = [];
+          const nextNotes = studyNotesRef.current.map((n) => {
+            if (!notesToClean.some((c) => c.id === n.id)) return n;
+            const updatedNote: StudyNote = {
+              ...n,
+              attachments: (n.attachments || []).filter(
+                (a) => a.id !== legacyRawId && (!existing.storagePath || a.storagePath !== existing.storagePath)
+              ),
+              videoLinks: (n.videoLinks || []).filter(
+                (v) => v.id !== legacyRawId && (!existing.url || v.url !== existing.url)
+              ),
+              updatedAt: nowIso,
+            };
+            cleanedNotes.push(updatedNote);
+            return updatedNote;
+          });
+          persistStudyNotes(nextNotes);
+          syncToCloudNow(async (activeUid) => {
+            await Promise.allSettled(
+              cleanedNotes.map((cn) => syncStudyNoteToCloud(activeUid, cn))
+            );
+          });
+        }
+      }
+
+      if (existing && existing.sourceType === 'file' && options?.deleteRemoteFile !== false) {
+        await deleteStudyAttachmentFile(existing.storagePath);
+      }
+
+      syncToCloudNow((activeUid) =>
+        deleteStudyMediaFromCloud(activeUid, id, true, extraTombstones)
+      );
+
+      if (!options?.silent) {
+        showToast({
+          type: 'info',
+          title: 'Media Removed',
+          message: existing
+            ? `"${existing.title || existing.fileName}" removed from Saved Media.`
+            : 'Media removed.',
+        });
+      }
+    },
+    [persistStudyMedia, persistStudyNotes, syncToCloudNow, showToast]
   );
 
   const studyDashboardSummary = useMemo(() => {
@@ -6432,6 +7102,9 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     logout,
     syncNow,
     pullFromCloud,
+    popupBlockedMode,
+    reportPopupBlocked,
+    clearPopupBlocked,
 
     habits,
     completions,
@@ -6549,6 +7222,7 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     stopwatchRecords,
     activeStopwatch,
     studyNotes,
+    studyMedia,
     studyDashboardSummary,
     getStudyAnalytics,
     startStudyTimer,
@@ -6569,6 +7243,10 @@ export function LifeOSProvider({ children }: { children: React.ReactNode }) {
     createStudyNote,
     updateStudyNote,
     deleteStudyNote,
+    addStudyMediaItem,
+    addStudyMediaBatch,
+    updateStudyMediaItem,
+    deleteStudyMediaItem,
   };
 
   return <LifeOSContext.Provider value={value}>{children}</LifeOSContext.Provider>;

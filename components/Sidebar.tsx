@@ -46,7 +46,7 @@ const STUDY_SUB_ITEMS: {
   { id: 'study_timer', label: 'Study Timer', icon: Timer },
   { id: 'stopwatch', label: 'Stopwatch', icon: Gauge },
   { id: 'study_analytics', label: 'Study Analytics', icon: BarChart3 },
-  { id: 'study_notes', label: 'Study Notes', icon: FileText },
+  { id: 'study_notes', label: 'Notes & Media', icon: FileText },
 ];
 
 export function Sidebar() {
@@ -62,6 +62,7 @@ export function Sidebar() {
     activeStudyTimer,
     activeStopwatch,
     studyNotes,
+    studyMedia,
     user,
     loginWithGoogle,
     isOnline,
@@ -258,13 +259,14 @@ export function Sidebar() {
                 {STUDY_SUB_ITEMS.map((sub) => {
                   const SubIcon = sub.icon;
                   const isSubActive = activeTab === sub.id;
+                  const totalNotesAndMedia = studyNotes.length + studyMedia.length;
                   const badge =
                     sub.id === 'study_timer' && activeTimerElapsed
                       ? activeTimerElapsed
                       : sub.id === 'stopwatch' && activeStopwatchElapsed
                         ? activeStopwatchElapsed
-                        : sub.id === 'study_notes' && studyNotes.length > 0
-                          ? studyNotes.length
+                        : sub.id === 'study_notes' && totalNotesAndMedia > 0
+                          ? totalNotesAndMedia
                           : undefined;
 
                   return (

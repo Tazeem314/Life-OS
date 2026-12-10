@@ -13,6 +13,7 @@ export type StudySubject =
   | string;
 
 export const DEFAULT_STUDY_SUBJECTS: readonly string[] = [
+  'General',
   'Mathematics',
   'Science',
   'Physics',
@@ -157,6 +158,30 @@ export interface StudyNote {
   isFavorite: boolean;
   attachments: StudyNoteAttachment[];
   videoLinks: StudyNoteVideoLink[];
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+export type StudyMediaSourceType = 'file' | 'video_link';
+
+export interface StudyMediaItem {
+  id: string;
+  userId?: string;
+  sourceType: StudyMediaSourceType;
+  kind: StudyAttachmentKind;
+  title: string;
+  notes?: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath: string;
+  downloadUrl: string;
+  storageLocation?: 'cloud' | 'drive' | 'local';
+  uploadedAt: string; // ISO
+  url?: string;
+  platform?: 'youtube' | 'external';
+  embedUrl?: string;
+  legacyNoteId?: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
 }
