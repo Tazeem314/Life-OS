@@ -8,6 +8,7 @@ import {
   connectGoogleDrive,
   getDriveAccessToken,
   isPopupBlockedError,
+  isRestoringDriveAccessState,
   subscribeDriveAuthChange,
 } from '@/lib/firebase';
 import {
@@ -54,10 +55,22 @@ function getDriveTokenServerSnapshot(): boolean {
   return false;
 }
 
+function getDriveRestoringSnapshot(): boolean {
+  return isRestoringDriveAccessState();
+}
+
 export function useDriveTokenState(): boolean {
   return useSyncExternalStore(
     subscribeDriveAuthChange,
     getDriveTokenSnapshot,
+    getDriveTokenServerSnapshot
+  );
+}
+
+export function useDriveAutoConnectingState(): boolean {
+  return useSyncExternalStore(
+    subscribeDriveAuthChange,
+    getDriveRestoringSnapshot,
     getDriveTokenServerSnapshot
   );
 }
@@ -67,6 +80,7 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
   const isLocal = Boolean(att && isLocalStudyAttachmentPath(storagePath));
   const isDrive = Boolean(att && isDriveAttachmentPath(storagePath));
   const isDriveConnected = useDriveTokenState();
+  const isRestoringDrive = useDriveAutoConnectingState();
 
   const [resolved, setResolved] = useState<{
     path: string;
@@ -127,6 +141,16 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
         // 2. Fetch from Google Drive using active in-memory OAuth access token
         const token = getDriveAccessToken();
         if (!token) {
+          if (isRestoringDriveAccessState()) {
+            setResolved({
+              path: storagePath,
+              url: null,
+              needsDriveConnect: false,
+              errorMsg: null,
+              loading: true,
+            });
+            return;
+          }
           setResolved({
             path: storagePath,
             url: null,
@@ -223,8 +247,11 @@ export function useResolvedAttachmentUrl(att: StudyNoteAttachment | null): Resol
     };
   }
 
-  const isLoading = !resolved || resolved.path !== storagePath || resolved.loading;
-  const url = isLoading ? null : resolved.url;
+  const resolvedLoading = !resolved || resolved.path !== storagePath || resolved.loading;
+  const waitingForAutoConnect =
+    isDrive && isRestoringDrive && (!resolved || resolved.path !== storagePath || !resolved.url);
+  const isLoading = resolvedLoading || waitingForAutoConnect;
+  const url = resolvedLoading ? null : resolved.url;
   const needsDriveConnect = isLoading ? false : resolved.needsDriveConnect;
   const errorMsg = isLoading ? null : resolved.errorMsg;
 

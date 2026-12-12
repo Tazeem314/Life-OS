@@ -5,6 +5,7 @@ import {
   getDownloadURL,
   deleteObject,
   getDriveAccessToken,
+  restoreDriveAccessSilently,
 } from './firebase';
 import { StudyAttachmentKind, StudyNoteAttachment } from './study-types';
 import {
@@ -579,8 +580,11 @@ export async function uploadStudyAttachmentDetailed(
     );
   }
 
-  // 1. Primary cloud sync: Google Drive (when user has an active Drive session token)
-  const driveAccessToken = getDriveAccessToken();
+  // 1. Primary cloud sync: Google Drive (silently restoring session token if needed)
+  let driveAccessToken = getDriveAccessToken();
+  if (!driveAccessToken) {
+    driveAccessToken = await restoreDriveAccessSilently();
+  }
   if (driveAccessToken) {
     try {
       onProgress?.(0, 'drive');
@@ -737,7 +741,10 @@ export async function syncLocalAttachmentToDrive(
     signal?: AbortSignal;
   }
 ): Promise<StudyNoteAttachment> {
-  const driveAccessToken = getDriveAccessToken();
+  let driveAccessToken = getDriveAccessToken();
+  if (!driveAccessToken) {
+    driveAccessToken = await restoreDriveAccessSilently();
+  }
   if (!driveAccessToken) {
     throw new DriveAuthError('Please connect Google Drive first to sync this file.');
   }
@@ -796,7 +803,10 @@ export async function deleteStudyAttachmentFile(storagePath?: string): Promise<v
   }
   if (isDriveAttachmentPath(storagePath)) {
     await deleteLocalStudyMedia(storagePath);
-    const accessToken = getDriveAccessToken();
+    let accessToken = getDriveAccessToken();
+    if (!accessToken) {
+      accessToken = await restoreDriveAccessSilently();
+    }
     if (!accessToken) {
       return;
     }

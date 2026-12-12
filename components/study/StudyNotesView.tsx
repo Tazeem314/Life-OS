@@ -19,7 +19,9 @@ import {
   getDriveAccessToken,
   isPopupBlockedError,
   isPopupCancelledError,
+  restoreDriveAccessSilently,
 } from '@/lib/firebase';
+import { getLocalStudyMediaBlob } from '@/lib/study-local-media';
 import {
   DriveFileSummary,
   driveFileToStudyMediaItem,
@@ -32,6 +34,7 @@ import {
   StudyImageCard,
   StudyImageLightbox,
   StudyVideoCard,
+  useDriveAutoConnectingState,
   useDriveTokenState,
 } from './StudyAttachmentMedia';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -232,6 +235,7 @@ export function StudyNotesView() {
   // SECTION 1 STATE: SAVED MEDIA VAULT (Completely independent of notes)
   // =========================================================================
   const isDriveConnected = useDriveTokenState();
+  const isRestoringDrive = useDriveAutoConnectingState();
   const [connectingDrive, setConnectingDrive] = useState(false);
   const [syncingMediaId, setSyncingMediaId] = useState<string | null>(null);
 
@@ -266,6 +270,18 @@ export function StudyNotesView() {
   const uploadAbortRef = useRef<AbortController | null>(null);
   const addStudyMediaBatchRef = useRef(addStudyMediaBatch);
 
+  const autoSyncedLocalIdsRef = useRef<Set<string>>(new Set());
+  const studyMediaRef = useRef<StudyMediaItem[]>(studyMedia);
+  const updateStudyMediaItemRef = useRef(updateStudyMediaItem);
+
+  useEffect(() => {
+    studyMediaRef.current = studyMedia;
+  }, [studyMedia]);
+
+  useEffect(() => {
+    updateStudyMediaItemRef.current = updateStudyMediaItem;
+  }, [updateStudyMediaItem]);
+
   useEffect(() => {
     addStudyMediaBatchRef.current = addStudyMediaBatch;
   }, [addStudyMediaBatch]);
@@ -277,6 +293,15 @@ export function StudyNotesView() {
   }, []);
 
   const userUid = user?.uid;
+
+  // Attempt silent Drive token restore if user is already signed in with Gmail when opening Notes & Media
+  useEffect(() => {
+    if (!userUid || isDriveConnected) return;
+    const timer = window.setTimeout(() => {
+      void restoreDriveAccessSilently();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [userUid, isDriveConnected]);
 
   // Auto-sync files from Google Drive "Life OS Study Media" directly into Saved Media Vault
   useEffect(() => {
@@ -319,6 +344,67 @@ export function StudyNotesView() {
       controller.abort();
     };
   }, [userUid, isDriveConnected]);
+
+  // Automatically upload any device-local files queued on this device once Google Drive connects
+  const pendingLocalMediaIds = useMemo(
+    () =>
+      studyMedia
+        .filter((m) => m.sourceType === 'file' && m.storageLocation === 'local')
+        .map((m) => m.id)
+        .join(','),
+    [studyMedia]
+  );
+
+  useEffect(() => {
+    if (!userUid || !isDriveConnected || !pendingLocalMediaIds) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const localItems = studyMediaRef.current.filter(
+        (m) =>
+          m.sourceType === 'file' &&
+          m.storageLocation === 'local' &&
+          !autoSyncedLocalIdsRef.current.has(m.id)
+      );
+      if (localItems.length === 0) return;
+
+      let migratedCount = 0;
+      for (const item of localItems) {
+        if (controller.signal.aborted || !getDriveAccessToken()) break;
+        autoSyncedLocalIdsRef.current.add(item.id);
+        try {
+          const blob = await getLocalStudyMediaBlob(item.storagePath);
+          if (!blob || controller.signal.aborted) continue;
+          const migrated = await syncLocalAttachmentToDrive(item, 'vault', {
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) break;
+          updateStudyMediaItemRef.current(item.id, {
+            storagePath: migrated.storagePath,
+            downloadUrl: migrated.downloadUrl,
+            storageLocation: migrated.storageLocation,
+            uploadedAt: migrated.uploadedAt,
+          });
+          migratedCount += 1;
+        } catch {
+          // Leave in local storage if upload failed; user can still retry manually
+        }
+      }
+
+      if (migratedCount > 0 && !controller.signal.aborted) {
+        setLocalStorageNotice('');
+        showToast({
+          type: 'success',
+          title: 'Auto-Synced to Google Drive',
+          message: `${migratedCount} saved ${migratedCount === 1 ? 'file' : 'files'} automatically backed up to Google Drive.`,
+        });
+      }
+    }, 150);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [userUid, isDriveConnected, pendingLocalMediaIds, showToast]);
 
   const savedDriveFileIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1114,15 +1200,21 @@ export function StudyNotesView() {
             <button
               type="button"
               onClick={() => refreshDriveLibrary(true)}
-              disabled={driveLibraryLoading || connectingDrive}
+              disabled={driveLibraryLoading || connectingDrive || isRestoringDrive}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs sm:text-sm rounded-xl shadow-xs transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
-              {driveLibraryLoading || connectingDrive ? (
+              {driveLibraryLoading || connectingDrive || isRestoringDrive ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <RefreshCw className="w-4 h-4" />
               )}
-              <span>{isDriveConnected ? 'Sync Google Drive' : 'Connect Google Drive'}</span>
+              <span>
+                {isDriveConnected
+                  ? 'Sync Google Drive'
+                  : isRestoringDrive
+                    ? 'Connecting Drive...'
+                    : 'Resume Google Drive'}
+              </span>
             </button>
           ) : (
             <button
@@ -1241,12 +1333,19 @@ export function StudyNotesView() {
                 </button>
               </div>
             </div>
+          ) : isRestoringDrive ? (
+            <div className="p-3.5 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/60 text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2.5">
+              <Loader2 className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin shrink-0" />
+              <span>
+                Connecting automatically to your Gmail&apos;s <strong>Google Drive</strong>...
+              </span>
+            </div>
           ) : (
             <div className="p-3.5 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/70 text-xs text-sky-900 dark:text-sky-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="flex items-start gap-2 leading-relaxed">
                 <Cloud className="w-4 h-4 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
                 <span>
-                  Connect <strong>Google Drive</strong> for this session to automatically sync, stream, and restore all photos, documents, and videos in your Saved Media vault across every device (15 GB free).
+                  Your browser paused automatic <strong>Google Drive</strong> renewal after this refresh. Tap <strong>Resume Google Drive</strong> once to re-link Drive sync with your Gmail for this tab (15 GB free).
                 </span>
               </span>
               <div className="flex items-center gap-2 shrink-0">
@@ -1268,7 +1367,7 @@ export function StudyNotesView() {
                   ) : (
                     <RefreshCw className="w-3.5 h-3.5" />
                   )}
-                  <span>Connect Google Drive</span>
+                  <span>Resume Google Drive</span>
                 </button>
               </div>
             </div>
